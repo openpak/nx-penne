@@ -37,6 +37,19 @@ environment table and the quadlet/Traefik layout are in [deploy.md](docs/deploy.
 - [Penne protocol](docs/penne-protocol.md)
 - [Penne record shape (2026-09-16)](docs/penne-record-shape-2026-09-16.md)
 
+## Local testing and contributing
+
+Run the clean-checkout check without owner credentials or production access:
+
+```sh
+GOWORK=off go vet ./... && GOWORK=off go test -race ./...
+```
+
+Tests run standalone against synthetic fixtures without production credentials.
+
+- **Quickstart & starter tasks:** [Repository quickstarts](https://docs.openpak.org/contributors/quickstarts/) · [Contributor backlog](https://docs.openpak.org/contributors/backlog/) · [Ports](https://docs.openpak.org/contributors/ports/)
+- **Owner & triage:** `switch` team · [Issues](https://github.com/openpak/nx-penne/issues) · [CONTRIBUTING.md](https://github.com/openpak/.github/blob/main/CONTRIBUTING.md) · [SECURITY.md](https://github.com/openpak/.github/blob/main/SECURITY.md)
+
 ## Licence
 
 AGPL-3.0-only. See [LICENSE](LICENSE).
