@@ -33,7 +33,6 @@ environment table and the quadlet/Traefik layout are in [deploy.md](docs/deploy.
 - [Protocol](docs/protocol.md)
 - [Deploy](docs/deploy.md)
 - [Penne frontline](docs/penne-frontline.md)
-- [Penne message delivery (2026-09-20)](protocol notes)
 - [Penne protocol](docs/penne-protocol.md)
 - [Penne record shape (2026-09-16)](docs/penne-record-shape-2026-09-16.md)
 
