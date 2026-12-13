@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"log"
@@ -313,5 +315,120 @@ func TestPasswordlessPenneIdIsRefusedOnceRevoked(t *testing.T) {
 
 	if w.Code != 401 {
 		t.Fatalf("status %d, want 401 for a revoked registration", w.Code)
+	}
+}
+
+// Consoles that previously registered against Nintendo (or another server) keep
+// that penne_id in NAND and present it without a password on /notification_tokens
+// right after linking an account (ticket #5: Switch 2154-5401). When the request
+// carries a valid OpenPak bearer token, the unknown id is adopted provisionally
+// so linking succeeds; a subsequent /v1/login_tickets binds its password once,
+// while unauthenticated callers and wrong-password takeovers stay rejected.
+func TestNotificationTokenAdoptsUnknownPasswordlessPenneIdForProvenAccount(t *testing.T) {
+	s, _ := liveServer(t)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa key: %v", err)
+	}
+	s.key = key
+	store := s.notifStore()
+
+	bearerFor := func(sub string) string {
+		return "Bearer " + signJWT(map[string]any{"alg": "RS256", "kid": "k"}, map[string]any{"sub": sub, "exp": time.Now().Add(time.Hour).Unix()}, key)
+	}
+
+	const foreignID = "pforeignnintendo0000000000000001"
+	const account = "1000000000a100010000000000000002"
+	ntBody := `{"penne_id":"` + foreignID + `","application_id":"0x010000000000003e"}`
+
+	// Without a valid bearer, an unknown passwordless penne_id is still refused.
+	rNoAuth := httptest.NewRequest("POST",
+		"https://god.hac.lp1.penne.srv.nintendo.net/v1/accounts/"+account+"/notification_tokens",
+		strings.NewReader(ntBody))
+	rNoAuth.Host = "god.hac.lp1.penne.srv.nintendo.net"
+	wNoAuth := httptest.NewRecorder()
+	s.penne(wNoAuth, rNoAuth, []byte(ntBody))
+	if wNoAuth.Code != 401 {
+		t.Fatalf("unauthenticated status = %d, want 401", wNoAuth.Code)
+	}
+
+	// /v1/login_tickets must never adopt passwordlessly.
+	ltNoPw := `{"id":"` + foreignID + `"}`
+	rLTNoPw := httptest.NewRequest("POST", "https://val.hac.lp1.penne.srv.nintendo.net/v1/login_tickets", strings.NewReader(ltNoPw))
+	rLTNoPw.Host = "val.hac.lp1.penne.srv.nintendo.net"
+	rLTNoPw.Header.Set("Authorization", bearerFor("cert-1111111111111111"))
+	wLTNoPw := httptest.NewRecorder()
+	s.penne(wLTNoPw, rLTNoPw, []byte(ltNoPw))
+	if wLTNoPw.Code != 401 {
+		t.Fatalf("passwordless login_tickets status = %d, want 401", wLTNoPw.Code)
+	}
+
+	// With a valid OpenPak bearer on /notification_tokens, the foreign penne_id is adopted.
+	r := httptest.NewRequest("POST",
+		"https://god.hac.lp1.penne.srv.nintendo.net/v1/accounts/"+account+"/notification_tokens",
+		strings.NewReader(ntBody))
+	r.Host = "god.hac.lp1.penne.srv.nintendo.net"
+	r.Header.Set("Authorization", bearerFor("cert-1111111111111111"))
+	w := httptest.NewRecorder()
+	s.penne(w, r, []byte(ntBody))
+	if w.Code != 200 {
+		t.Fatalf("authenticated notification_tokens status = %d: %s", w.Code, w.Body.String())
+	}
+	a := store.AssocByID(foreignID)
+	if a == nil || len(a.AccountIDs) == 0 || a.AccountIDs[0] != account {
+		t.Fatalf("adopted registration = %v, want account %s recorded", a, account)
+	}
+
+	// Later, the console calls /v1/login_tickets with its password: binds once and succeeds.
+	ltBody := `{"id":"` + foreignID + `","password":"nintendo-secret-password"}`
+	rLT := httptest.NewRequest("POST", "https://val.hac.lp1.penne.srv.nintendo.net/v1/login_tickets", strings.NewReader(ltBody))
+	rLT.Host = "val.hac.lp1.penne.srv.nintendo.net"
+	rLT.Header.Set("Authorization", bearerFor("cert-1111111111111111"))
+	wLT := httptest.NewRecorder()
+	s.penne(wLT, rLT, []byte(ltBody))
+	if wLT.Code != 200 {
+		t.Fatalf("first login_tickets after passwordless adopt status = %d: %s", wLT.Code, wLT.Body.String())
+	}
+
+	// Once bound, a wrong password cannot take over the id on /v1/login_tickets or /v1/penne_ids.
+	badLT := `{"id":"` + foreignID + `","password":"wrong-password"}`
+	rBad := httptest.NewRequest("POST", "https://val.hac.lp1.penne.srv.nintendo.net/v1/login_tickets", strings.NewReader(badLT))
+	rBad.Host = "val.hac.lp1.penne.srv.nintendo.net"
+	rBad.Header.Set("Authorization", bearerFor("cert-2222222222222222"))
+	wBad := httptest.NewRecorder()
+	s.penne(wBad, rBad, []byte(badLT))
+	if wBad.Code != 401 {
+		t.Fatalf("wrong password login_tickets status = %d, want 401", wBad.Code)
+	}
+
+	rBadRot := httptest.NewRequest("POST", "https://god.hac.lp1.penne.srv.nintendo.net/v1/penne_ids", strings.NewReader(badLT))
+	rBadRot.Host = "god.hac.lp1.penne.srv.nintendo.net"
+	wBadRot := httptest.NewRecorder()
+	s.penne(wBadRot, rBadRot, []byte(badLT))
+	if wBadRot.Code != 403 {
+		t.Fatalf("wrong password rotation status = %d, want 403", wBadRot.Code)
+	}
+}
+
+// A passwordlessly adopted id that has never bound a password can still rotate cleanly
+// on /v1/penne_ids without being locked out with 403.
+func TestPasswordlessAdoptedPenneIdCanRotateOnPenneIDs(t *testing.T) {
+	s, _ := liveServer(t)
+	store := s.notifStore()
+	const foreignID = "pforeignrotate000000000000000002"
+	if _, ok := store.Adopt(foreignID, "", "dev-1", "user-1", time.Now()); !ok {
+		t.Fatal("passwordless adopt failed")
+	}
+
+	rotBody := `{"id":"` + foreignID + `","password":"some-nintendo-password"}`
+	r := httptest.NewRequest("POST", "https://god.hac.lp1.penne.srv.nintendo.net/v1/penne_ids", strings.NewReader(rotBody))
+	r.Host = "god.hac.lp1.penne.srv.nintendo.net"
+	w := httptest.NewRecorder()
+	s.penne(w, r, []byte(rotBody))
+	if w.Code != 200 {
+		t.Fatalf("rotation of passwordless adopted id status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	if store.AssocIfLive(foreignID) != nil {
+		t.Fatal("provisional id was not revoked on rotation")
 	}
 }

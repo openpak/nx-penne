@@ -399,19 +399,41 @@ func (s *penneStore) ResolveUser(id string) string {
 	return id
 }
 
-// Adopt takes a credential pair the console already holds and makes it real,
-// but only when the id is unknown here and the caller proved an account with a
-// BAAS token: the id names the registration, the token authorizes it. Consoles
-// registered against the permissive build carry ids this store never minted,
-// and without this they retry a 401 forever instead of re-registering.
+// Adopt takes a credential pair (or a passwordless penne_id on bearer-authenticated
+// account routes) the console already holds and makes it real, when the id is unknown
+// here and the caller proved an account with a BAAS/device token: the id names the
+// registration, the token authorizes it. Consoles that previously registered against
+// Nintendo or an older server carry ids this store never minted, and without this they
+// receive 401 (Switch 2154-5401) during account linking or retry 401 forever.
+//
+// When adopted without a password (e.g. /notification_tokens), PasswordHash stays empty
+// until the console later presents its password on /v1/login_tickets with a valid token,
+// at which point the password is bound once and cannot be overwritten.
 func (s *penneStore) Adopt(id, password, deviceID, userID string, now time.Time) (*penneAssoc, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if id == "" || password == "" || userID == "" || s.d.Assocs[id] != nil {
+	if id == "" || userID == "" {
 		return nil, false
 	}
+	if a := s.d.Assocs[id]; a != nil {
+		if a.RevokedAt == 0 && a.PasswordHash == "" && password != "" {
+			a.PasswordHash = hashCred(password)
+			if a.DeviceID == "" && deviceID != "" {
+				a.DeviceID = deviceID
+				s.d.ByDevice[deviceID] = id
+			}
+			s.saveLocked()
+			cp := *a
+			return &cp, true
+		}
+		return nil, false
+	}
+	pwHash := ""
+	if password != "" {
+		pwHash = hashCred(password)
+	}
 	a := &penneAssoc{
-		ID: id, PasswordHash: hashCred(password),
+		ID: id, PasswordHash: pwHash,
 		UserID: userID, DeviceID: deviceID,
 		CreatedAt: now.Unix(),
 	}
@@ -425,15 +447,22 @@ func (s *penneStore) Adopt(id, password, deviceID, userID string, now time.Time)
 	return &cp, true
 }
 
-// KnowsAssoc says whether this store ever minted an id, without saying
-// anything about its password. Registration needs the distinction that
-// CheckAssoc deliberately hides: an id we never minted is not an attacker, it
-// is a console carrying credentials from somewhere else, and answering it with
-// a denial locks it out of notifications for good.
+// KnowsAssoc says whether this store ever minted or adopted an id, without saying
+// anything about its password.
 func (s *penneStore) KnowsAssoc(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.d.Assocs[id] != nil
+}
+
+// HasPasswordAssoc reports whether id is a known registration with a bound password.
+// Rotation (/v1/penne_ids) refuses wrong passwords for these with 403, while an id
+// provisionally adopted without a password may still rotate cleanly.
+func (s *penneStore) HasPasswordAssoc(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.d.Assocs[id]
+	return a != nil && a.PasswordHash != ""
 }
 
 // AssocIfLive returns a registration by id when it exists and has not been
@@ -461,7 +490,7 @@ func (s *penneStore) CheckAssoc(id, password string, now time.Time) (*penneAssoc
 
 func (s *penneStore) checkAssocLocked(id, password string, now time.Time) (*penneAssoc, error) {
 	a := s.d.Assocs[id]
-	if a == nil || subtle.ConstantTimeCompare([]byte(a.PasswordHash), []byte(hashCred(password))) != 1 {
+	if a == nil || a.PasswordHash == "" || password == "" || subtle.ConstantTimeCompare([]byte(a.PasswordHash), []byte(hashCred(password))) != 1 {
 		return nil, errors.New("unknown penne credentials")
 	}
 	if a.RevokedAt != 0 {

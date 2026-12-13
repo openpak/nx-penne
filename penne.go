@@ -86,11 +86,14 @@ func (s *server) penne(w http.ResponseWriter, r *http.Request, body []byte) {
 			switch _, err := store.CheckAssoc(id, str(in, "password"), now); {
 			case err == nil:
 				store.Revoke(id, now)
-			case store.KnowsAssoc(id):
+			case store.HasPasswordAssoc(id):
 				log.Printf("[nx-penne] penne: rotation denied for a known id (%v)", redact.Err(err))
 				writeJSON(w, 403, map[string]any{"status": 403, "title": "forbidden"})
 				return
 			default:
+				if store.KnowsAssoc(id) {
+					store.Revoke(id, now)
+				}
 				log.Printf("[nx-penne] penne: console presented an id this store never minted (device %s, user %s); minting a fresh registration", redact.Tag(deviceID), redact.Tag(userID))
 			}
 		}
@@ -99,7 +102,7 @@ func (s *server) penne(w http.ResponseWriter, r *http.Request, body []byte) {
 	case strings.HasPrefix(host, "god.") && p == "/v1/immigrate":
 		writeJSON(w, 404, map[string]any{}) // nothing to migrate from legacy NPNS
 	case strings.HasPrefix(host, "god.") && strings.HasSuffix(p, "/notification_tokens"):
-		assoc, ok := s.penneAuthedAssoc(store, in, userID, deviceID, now)
+		assoc, ok := s.penneAuthedAssocOpts(store, in, userID, deviceID, now, true)
 		if ok {
 			// ResolveUser: the bearer here is usually the console's device
 			// token, whose subject is the certificate, and AccountUsers is
@@ -123,7 +126,7 @@ func (s *server) penne(w http.ResponseWriter, r *http.Request, body []byte) {
 		if cl, err := parseJWT(str(in, "nsa_id_token"), nil); err == nil {
 			nsa = str(cl, "sub")
 		}
-		if assoc, ok := s.penneAuthedAssoc(store, in, userID, deviceID, now); ok && nsa != "" {
+		if assoc, ok := s.penneAuthedAssocOpts(store, in, userID, deviceID, now, true); ok && nsa != "" {
 			store.LinkNSA(assoc.ID, nsa, now)
 			// The id token names this profile's own account.
 			store.NoteAccount(assoc.ID, accountID, "")
@@ -213,6 +216,10 @@ func penneAccountID(p string) string {
 // association. The last fallback keeps the console's bootstrap moving when its
 // request shape carries no credentials; it is recorded as provisional.
 func (s *server) penneAuthedAssoc(store *penneStore, in map[string]any, userID, deviceID string, now time.Time) (*penneAssoc, bool) {
+	return s.penneAuthedAssocOpts(store, in, userID, deviceID, now, false)
+}
+
+func (s *server) penneAuthedAssocOpts(store *penneStore, in map[string]any, userID, deviceID string, now time.Time, allowPasswordlessAdopt bool) (*penneAssoc, bool) {
 	if id := penneCred(in); id != "" {
 		pw := str(in, "password")
 		if a, err := store.CheckAssoc(id, pw, now); err == nil {
@@ -237,11 +244,16 @@ func (s *server) penneAuthedAssoc(store *penneStore, in map[string]any, userID, 
 				return a, true
 			}
 		}
-		// An id this store never minted, from a console that registered against
-		// the old build: adopt it under the account the request already proved.
-		if a, ok := store.Adopt(id, pw, deviceID, store.ResolveUser(userID), now); ok {
-			log.Printf("[nx-penne] penne: adopted a pre-existing id for user %s device %s", redact.Tag(userID), redact.Tag(deviceID))
-			return a, true
+		// An id this store never minted — from a console that registered
+		// against Nintendo or an earlier server: adopt it under the account
+		// the bearer token already proved. Account-scoped routes (/notification_tokens,
+		// /links) never send a password, so allowPasswordlessAdopt lets them
+		// adopt the id provisionally until /v1/login_tickets binds its password.
+		if pw != "" || allowPasswordlessAdopt {
+			if a, ok := store.Adopt(id, pw, deviceID, store.ResolveUser(userID), now); ok {
+				log.Printf("[nx-penne] penne: adopted a pre-existing id for user %s device %s", redact.Tag(userID), redact.Tag(deviceID))
+				return a, true
+			}
 		}
 		// A known id with a wrong password is a denial, never a fallback.
 		log.Printf("[nx-penne] penne: supplied id denied (bad credentials)")
