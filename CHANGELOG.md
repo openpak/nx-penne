@@ -1,5 +1,10 @@
 # Changelog: nx-penne
 
+## 0.3.4 - 2026-12-14
+
+- Bidirectional `frontlineStream` connections now run the presence-renewal ticker (and renew on awake open) so real Switch consoles do not lose their 120 s presence lease every two minutes into fragmented play sessions (`openpak/prds#388`).
+- Respect console sleep power state (`X-Power-State: sleep` header and `PowerState` `"Sleep"`/`"Awake"` frames): entering sleep immediately sends `OFFLINE` for published `(user, device)` pairs and halts renewals; `DAPresence` frames received while asleep are still immediately Acked so `npns` stays healthy, while non-`OFFLINE` presence is suppressed until `"Awake"` restores it.
+
 ## 0.3.0 - 2026-11-04
 
 - Account erasure (card #120): `DELETE /internal/accounts/{account_id}/data` with `Authorization: Bearer $ACCOUNT_ERASE_KEY` on the internal listener (`NX_API_ADDR`, default `:20070`, container network; console hosts never reach it). Unset key = 503, bad key = 401, non-UUID = 400. Reply `{"service":"nx-penne","rows":N}`, one `account erased` log line.

@@ -28,7 +28,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/openpak/nx-common/nxapi"
 
 	"nx-penne/internal/penne"
 	"nx-penne/redact"
@@ -126,6 +129,7 @@ func (s *server) frontlineHeldOpen(w http.ResponseWriter, r *http.Request, rec *
 		ctx: ctx, cancel: cancel, send: make(chan penneOutbound, penneSendQueue), prio: make(chan []byte, 1),
 		done: make(chan struct{}),
 	}
+	sess.asleep.Store(isSleepPowerState(r.Header.Get("X-Power-State")))
 	s.penneHub.attach(sess)
 	defer s.penneHub.detach(sess)
 	defer cancel()
@@ -149,6 +153,7 @@ func (s *server) frontlineHeldOpen(w http.ResponseWriter, r *http.Request, rec *
 
 	// Finite-body connections need the same offline replay as stream connections.
 	s.penneWakeConsole(sess)
+	s.penneRenewPresence(sess)
 
 	ticker := time.NewTicker(frontlineKeepalive)
 	defer ticker.Stop()
@@ -234,6 +239,7 @@ func (s *server) frontlineStream(w http.ResponseWriter, r *http.Request, rec *pe
 		ctx: ctx, cancel: cancel, send: make(chan penneOutbound, penneSendQueue), prio: make(chan []byte, 1),
 		done: make(chan struct{}),
 	}
+	sess.asleep.Store(isSleepPowerState(r.Header.Get("X-Power-State")))
 	s.penneHub.attach(sess)
 	defer s.penneHub.detach(sess)
 	log.Printf("[nx-penne] penne frontline: open (stream) user=%s device=%s proto=%s te=%v",
@@ -265,6 +271,14 @@ func (s *server) frontlineStream(w http.ResponseWriter, r *http.Request, rec *pe
 		return
 	}
 	s.notifStore().framesOut.Add(1)
+	s.penneRenewPresence(sess)
+
+	// Renew presence in nx-baas while the bidirectional stream is open and awake.
+	// Unlike frontlineHeldOpen, nothing is flushed on the HTTP chunked stream:
+	// TCP keepalive handles the wire, and this ticker only refreshes the core lease
+	// so a quiet game does not lapse every 120 s into fragmented play sessions.
+	ticker := time.NewTicker(frontlineKeepalive)
+	defer ticker.Stop()
 
 	for {
 		select {
@@ -274,6 +288,8 @@ func (s *server) frontlineStream(w http.ResponseWriter, r *http.Request, rec *pe
 			brw.Writer.WriteString("0\r\n\r\n") //nolint:errcheck // closing anyway
 			brw.Writer.Flush()
 			return
+		case <-ticker.C:
+			s.penneRenewPresence(sess)
 		case frame := <-sess.prio:
 			s.notifStore().framesOut.Add(1)
 			if err := writeChunk(penne.AppendFrame(nil, frame)); err != nil {
@@ -383,6 +399,13 @@ type penneSession struct {
 	// connection, so the keepalive can renew what the console has already
 	// said rather than let it lapse between changes.
 	published sync.Map
+	// lastPresence remembers the latest decoded DAPresence per user on this
+	// connection so waking on the same stream (PowerState "Awake") can restore it.
+	lastPresence sync.Map
+	// asleep records whether the console reported sleep mode (X-Power-State: sleep
+	// on connect, or a PowerState "Sleep" frame). While asleep, renewals and live
+	// DAPresence frames are suppressed so suspended games do not accrue sessions.
+	asleep atomic.Bool
 	// prio carries answers the console is blocking on. They must go out
 	// before anything queued, and a late one is fatal, so the channel holds
 	// exactly one and a reply that cannot leave at once is dropped.
@@ -689,6 +712,7 @@ func (s *server) penneDispatch(sess *penneSession, frame []byte) {
 		// The console sends "Awake" or "Sleep" and waits for that same word.
 		log.Printf("[nx-penne] penne: power state %s user=%s", state, redact.Tag(sess.user))
 		sess.ack(state)
+		s.penneSetPowerState(sess, state)
 
 	case penne.TypeHi, penne.TypeIdle, penne.TypeSubscriptionListRequest:
 		// Recovered empty/near-empty client messages: noted, no answer defined
@@ -749,7 +773,7 @@ func (s *server) penneDispatch(sess *penneSession, frame []byte) {
 			sess.ack(user + "/" + device)
 			sess.published.Store(user, device)
 		}
-		if s.penneNotePresence(p) {
+		if s.penneNoteSessionPresence(sess, p) {
 			return
 		}
 		store.unknownType.Add(1)
@@ -783,10 +807,55 @@ func (s *server) penneSweep() {
 	}
 }
 
+func isSleepPowerState(v string) bool {
+	v = strings.TrimSpace(v)
+	return strings.EqualFold(v, "sleep") || strings.EqualFold(v, "asleep")
+}
+
+// penneSetPowerState updates the session's sleep state from a PowerState frame.
+// Entering sleep immediately ends any live presence published on this connection;
+// waking restores the last non-offline presence (or renews) so a console resuming
+// on the same TCP stream does not stay offline until the next game change.
+func (s *server) penneSetPowerState(sess *penneSession, state string) {
+	switch {
+	case isSleepPowerState(state):
+		if !sess.asleep.Swap(true) {
+			sess.published.Range(func(user, device any) bool {
+				uid, _ := user.(string)
+				dev, _ := device.(string)
+				if uid != "" && dev != "" {
+					s.reportPresence(presenceJob{p: nxapi.Presence{
+						UserID: uid, Device: dev, State: "OFFLINE", ACDIndex: -1,
+					}})
+				}
+				return true
+			})
+		}
+	case strings.EqualFold(strings.TrimSpace(state), "awake"):
+		if sess.asleep.Swap(false) {
+			replayed := false
+			sess.lastPresence.Range(func(_, v any) bool {
+				p, ok := v.(nxapi.Presence)
+				if ok && p.UserID != "" && p.State != "" && p.State != "OFFLINE" {
+					s.reportPresence(presenceJob{p: p})
+					replayed = true
+				}
+				return true
+			})
+			if !replayed {
+				s.penneRenewPresence(sess)
+			}
+		}
+	}
+}
+
 // penneRenewPresence keeps alive what this console has already published. The
 // console publishes on change only, so between changes its people would fall
-// out of their lease and read as offline.
+// out of their lease and read as offline. Skipped while the console is asleep.
 func (s *server) penneRenewPresence(sess *penneSession) {
+	if sess.asleep.Load() {
+		return
+	}
 	sess.published.Range(func(user, device any) bool {
 		s.renewDevicePresence(user.(string), device.(string))
 		return true

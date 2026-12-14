@@ -33,5 +33,12 @@ The penne API on the internal listener (`X-Internal-Key`, strict), contract in n
 
 And it asks nx-baas (`ident.go`): an account's lock for the frontline, a viewer's
 online-notification preference, and it hands over the presence a console publishes
-(DAPresence) and its lease renewals, in order, without making the frontline wait. With the
-core away, a frontline still connects (lock unknown) and alerts are allowed.
+(DAPresence) and its lease renewals, in order, without making the frontline wait.
+Both frontline shapes (`frontlineStream` and `frontlineHeldOpen`) periodically renew
+published presence while the console is awake. When a console reports sleep mode
+(`X-Power-State: sleep` on connect or an inbound `PowerState` `"Sleep"` frame),
+the frontline still acknowledges every request frame immediately, marks published
+devices `OFFLINE` on sleep transition, stops renewing, and suppresses non-`OFFLINE`
+`DAPresence` frames until `"Awake"` (or a fresh awake connection) so suspended games
+do not accrue play sessions overnight. With the core away, a frontline still connects
+(lock unknown) and alerts are allowed.

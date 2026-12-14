@@ -43,6 +43,17 @@ import (
 // returns false when the frame is not one we can read, so the caller can keep
 // counting it as unparsed rather than pretending.
 func (s *server) penneNotePresence(p penne.Table) bool {
+	return s.penneNoteSessionPresence(nil, p)
+}
+
+// penneNoteSessionPresence decodes a DAPresence frame and forwards it to the
+// identity core unless the console's session is currently asleep. A sleeping
+// Switch keeps suspended games in its friends slots and republishes their
+// DAPresence on every background Penne reconnect; forwarding those frames
+// creates phantom play sessions overnight. The latest decoded presence is still
+// retained on the session so a later PowerState("Awake") on the same connection
+// can restore it.
+func (s *server) penneNoteSessionPresence(sess *penneSession, p penne.Table) bool {
 	device, _ := p.String(0)
 	userID, _ := p.String(1)
 	inner, ok := p.Table(2)
@@ -53,12 +64,20 @@ func (s *server) penneNotePresence(p penne.Table) bool {
 	doc, _ := inner.String(1)
 
 	state, appID, appField, groupID, acdIndex := presenceFromExtras(doc, stateByte)
+	pres := nxapi.Presence{
+		UserID: userID, Device: device, State: state, AppID: appID, AppField: appField, GroupID: groupID, ACDIndex: acdIndex,
+	}
+	if sess != nil {
+		sess.lastPresence.Store(userID, pres)
+		if sess.asleep.Load() && state != "OFFLINE" {
+			log.Printf("[nx-penne] penne: presence user=%s device=%s byte=%d %s app=%s suppressed (asleep)", redact.Tag(userID), redact.Tag(device), stateByte, state, appID)
+			return true
+		}
+	}
 	// Presence is the core's (nx-baas records it as the console's, client "switch": only a
 	// real console speaks Penne). Queued, so the frontline never waits on the core; an
 	// unknown user is the core's to ignore, and it logs that it did (ident.go).
-	s.reportPresence(presenceJob{p: nxapi.Presence{
-		UserID: userID, Device: device, State: state, AppID: appID, AppField: appField, GroupID: groupID, ACDIndex: acdIndex,
-	}})
+	s.reportPresence(presenceJob{p: pres})
 	log.Printf("[nx-penne] penne: presence user=%s device=%s byte=%d %s app=%s field(%d)", redact.Tag(userID), redact.Tag(device), stateByte, state, appID, len(appField))
 	return true
 }
