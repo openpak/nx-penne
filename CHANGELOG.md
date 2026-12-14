@@ -1,5 +1,9 @@
 # Changelog: nx-penne
 
+## v0.3.5 — 2026-12-14
+
+- Handle termination during service restarts. Allow active requests up to six seconds to finish. Long-lived connections can close at the deadline.
+
 ## 0.3.4 - 2026-12-14
 
 - Bidirectional `frontlineStream` connections now run the presence-renewal ticker (and renew on awake open) so real Switch consoles do not lose their 120 s presence lease every two minutes into fragmented play sessions (`openpak/prds#388`).

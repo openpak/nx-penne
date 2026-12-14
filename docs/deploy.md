@@ -48,3 +48,9 @@ The split itself (internal API, cut-over and rollback runbook) is in nx-baas `do
 ## Account erasure (card #120)
 
 `DELETE http://openpak-nx-penne:20070/internal/accounts/{account_id}/data`, `Authorization: Bearer <ACCOUNT_ERASE_KEY>` (shared key in the env file; unset = 503). Needs nx-baas reachable (`NX_CORE_URL`) to map the account to its BAAS user id; call it before the core finalises the deletion. Removes the account's registrations, tokens, tickets, subscriptions, push channels, queued and delivered-event records from `penne_state`. Idempotent.
+
+## Process termination
+
+Send `SIGTERM` or `SIGINT` and allow at least ten seconds before forcing a stop.
+Allow active requests up to six seconds to finish. Long-lived connections can close at the deadline.
+Check the service logs before retrying interrupted writes.

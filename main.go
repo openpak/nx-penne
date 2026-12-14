@@ -104,6 +104,8 @@ func (s *server) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
+	listeners := newHTTPGroup()
+	defer listeners.stop()
 	key, err := nxjwt.LoadRSAKey(getenv("BAAS_SIGNING_KEY", "/keys/baas_signing_key.pem"))
 	if err != nil {
 		log.Fatalf("%s signing key: %v", logPrefix, redact.Err(err))
@@ -120,17 +122,18 @@ func main() {
 	go s.presenceWorker()
 	// The sweeper drives delivery retries, expiry and retention (NTF-05).
 	go s.penneSweep()
-	go func() {
+	{
 		addr := getenv("NX_API_ADDR", ":20070")
 		log.Printf("%s internal API listening %s (penne API, forwarded god/val)", logPrefix, addr)
-		log.Fatal((&http.Server{Addr: addr, Handler: s.internalAPI(), ErrorLog: redact.ErrorLog()}).ListenAndServe())
-	}()
+		listeners.listen(&http.Server{Addr: addr, Handler: s.internalAPI(), ErrorLog: redact.ErrorLog()})
+	}
 	srv := &http.Server{
 		Addr: getenv("NX_ADDR", ":21000"), Handler: s,
 		TLSConfig: tlsConfig(), ErrorLog: redact.ErrorLog(),
 	}
 	log.Printf("%s listening %s; state in Postgres; core %s", logPrefix, srv.Addr, coreURL)
-	log.Fatal(srv.ListenAndServeTLS("", ""))
+	listeners.start(srv, func() error { return srv.ListenAndServeTLS("", "") })
+	listeners.wait()
 }
 
 // tlsConfig is the listener's TLS config. The ClientHello trace nxtls offers under debug
