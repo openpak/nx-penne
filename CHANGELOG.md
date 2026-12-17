@@ -1,5 +1,9 @@
 # Changelog: nx-penne
 
+## v0.3.6 — 2026-12-17
+
+- Normalize high-churn Penne sections (`penne_tickets`, `penne_tokens`, `penne_outbox`, `penne_delivered`) out of the monolithic `penne_state` (`id=1`) JSONB document with automatic one-time migration on startup, and stop `Sweep()` from writing to Postgres when nothing expired or changed (eliminates continuous multi-MB TOAST rewrites and autovacuum I/O churn).
+
 ## v0.3.5 — 2026-12-14
 
 - Handle termination during service restarts. Allow active requests up to six seconds to finish. Long-lived connections can close at the deadline.

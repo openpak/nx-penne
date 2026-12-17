@@ -109,15 +109,19 @@ func (s *penneStore) eraseUser(userID, naID string) (int, error) {
 			n++
 		}
 	}
+	var rmTokens []string
 	for k, t := range d.Tokens {
 		if t.UserID == userID || gone[t.PenneID] {
 			delete(d.Tokens, k)
+			rmTokens = append(rmTokens, k)
 			n++
 		}
 	}
+	var rmTickets []string
 	for k, t := range d.Tickets {
 		if t.UserID == userID || gone[t.PenneID] {
 			delete(d.Tickets, k)
+			rmTickets = append(rmTickets, k)
 			n++
 		}
 	}
@@ -136,7 +140,7 @@ func (s *penneStore) eraseUser(userID, naID string) (int, error) {
 		return 0, nil
 	}
 	if s.pg != nil {
-		if err := s.persistData(d); err != nil {
+		if err := s.persistEraseTx(d, userID, rmTokens, rmTickets); err != nil {
 			return 0, err
 		}
 	}

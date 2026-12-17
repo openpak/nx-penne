@@ -514,12 +514,14 @@ func (s *penneStore) Revoke(id string, now time.Time) int {
 	for _, t := range s.d.Tokens {
 		if t.PenneID == id && t.RevokedAt == 0 {
 			t.RevokedAt = now.Unix()
+			s.saveTokenLocked(t)
 			n++
 		}
 	}
 	for _, tk := range s.d.Tickets {
 		if tk.PenneID == id && tk.RevokedAt == 0 {
 			tk.RevokedAt = now.Unix()
+			s.saveTicketLocked(tk)
 			n++
 		}
 	}
@@ -536,16 +538,17 @@ func (s *penneStore) RevokeDevice(deviceID string, now time.Time) int {
 	for _, t := range s.d.Tokens {
 		if t.DeviceID == deviceID && t.RevokedAt == 0 {
 			t.RevokedAt = now.Unix()
+			s.saveTokenLocked(t)
 			n++
 		}
 	}
 	for _, tk := range s.d.Tickets {
 		if tk.DeviceID == deviceID && tk.RevokedAt == 0 {
 			tk.RevokedAt = now.Unix()
+			s.saveTicketLocked(tk)
 			n++
 		}
 	}
-	s.saveLocked()
 	return n
 }
 
@@ -559,11 +562,12 @@ func (s *penneStore) NotificationToken(id, password, userID, deviceID string, no
 		return "", err
 	}
 	tok := randHex(18)
-	s.d.Tokens[tok] = &penneTokenRec{
+	rec := &penneTokenRec{
 		Token: tok, PenneID: id, UserID: userID, DeviceID: deviceID,
 		CreatedAt: now.Unix(), ExpiresAt: now.Add(90 * 24 * time.Hour).Unix(),
 	}
-	s.saveLocked()
+	s.d.Tokens[tok] = rec
+	s.saveTokenLocked(rec)
 	return tok, nil
 }
 
@@ -576,11 +580,12 @@ func (s *penneStore) NotificationTokenFor(a *penneAssoc, accountID string, now t
 		return "", errors.New("penne registration revoked")
 	}
 	tok := randHex(18)
-	s.d.Tokens[tok] = &penneTokenRec{
+	rec := &penneTokenRec{
 		Token: tok, PenneID: a.ID, UserID: a.UserID, DeviceID: a.DeviceID, AccountID: accountID,
 		CreatedAt: now.Unix(), ExpiresAt: now.Add(90 * 24 * time.Hour).Unix(),
 	}
-	s.saveLocked()
+	s.d.Tokens[tok] = rec
+	s.saveTokenLocked(rec)
 	return tok, nil
 }
 
@@ -599,7 +604,7 @@ func (s *penneStore) IssueTicketFor(a *penneAssoc, now time.Time, ttl time.Durat
 		IssuedAt: now.Unix(), ExpiresAt: now.Add(ttl).Unix(),
 	}
 	s.d.Tickets[rec.TicketHash] = rec
-	s.saveLocked()
+	s.saveTicketLocked(rec)
 	return rec, ticket, nil
 }
 
@@ -620,7 +625,7 @@ func (s *penneStore) IssueTicket(id, password string, now time.Time, ttl time.Du
 		IssuedAt: now.Unix(), ExpiresAt: now.Add(ttl).Unix(),
 	}
 	s.d.Tickets[rec.TicketHash] = rec
-	s.saveLocked()
+	s.saveTicketLocked(rec)
 	return rec, ticket, nil
 }
 
@@ -838,7 +843,7 @@ func (s *penneStore) Submit(d PenneDelivery, now time.Time) PenneSubmission {
 		for _, e := range queue {
 			if e.Kind == d.Kind && fmt.Sprint(e.Payload["friendId"]) == subj {
 				e.Payload, e.CreatedAt, e.ExpiresAt = rec.Payload, rec.CreatedAt, rec.ExpiresAt
-				s.saveLocked()
+				s.saveOutboxLocked(d.UserID)
 				return PenneSubmission{Accepted: true, Outcome: pennePersisted, ID: d.ID}
 			}
 		}
@@ -869,7 +874,7 @@ func (s *penneStore) Submit(d PenneDelivery, now time.Time) PenneSubmission {
 		return PenneSubmission{Outcome: penneRejectFull, ID: d.ID}
 	}
 	s.d.Outbox[d.UserID] = append(queue, rec)
-	s.saveLocked()
+	s.saveOutboxLocked(d.UserID)
 	return PenneSubmission{Accepted: true, Outcome: pennePersisted, ID: d.ID}
 }
 
@@ -916,7 +921,7 @@ func (s *penneStore) MarkDelivered(userID, eventID string, now time.Time) {
 	}
 	seen[eventID] = now.Unix()
 	s.delivered.Add(1)
-	s.saveLocked()
+	s.saveDeliveredAndOutboxLocked(userID, eventID, now.Unix())
 }
 
 // MarkFailed schedules the retry with doubling backoff, or drops the event as
@@ -924,10 +929,12 @@ func (s *penneStore) MarkDelivered(userID, eventID string, now time.Time) {
 func (s *penneStore) MarkFailed(userID, eventID, errMsg string, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	found := false
 	for _, e := range s.d.Outbox[userID] {
 		if e.ID != eventID {
 			continue
 		}
+		found = true
 		e.Attempts++
 		e.LastError = errMsg
 		if e.ExpiresAt <= now.Unix() {
@@ -949,7 +956,9 @@ func (s *penneStore) MarkFailed(userID, eventID, errMsg string, now time.Time) {
 		}
 		break
 	}
-	s.saveLocked()
+	if found {
+		s.saveOutboxLocked(userID)
+	}
 }
 
 // AckDelivery settles a delivery by id: true when it was still pending (and is
@@ -969,7 +978,7 @@ func (s *penneStore) AckDelivery(userID, eventID string, now time.Time) bool {
 			}
 			seen[eventID] = now.Unix()
 			s.delivered.Add(1)
-			s.saveLocked()
+			s.saveDeliveredAndOutboxLocked(userID, eventID, now.Unix())
 			return true
 		}
 	}
@@ -991,6 +1000,7 @@ func (s *penneStore) Sweep(now time.Time) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var kicked []string
+	var changedOutbox []string
 	unix := now.Unix()
 	for uid, queue := range s.d.Outbox {
 		kept := queue[:0]
@@ -1009,32 +1019,49 @@ func (s *penneStore) Sweep(now time.Time) []string {
 		}
 		if changed {
 			s.d.Outbox[uid] = kept
+			changedOutbox = append(changedOutbox, uid)
 		}
 		if changed || due {
 			kicked = append(kicked, uid)
 		}
 	}
+	deliveredCutoff := unix - int64(deliveredRetention/time.Second)
+	prunedDelivered := false
 	for uid, seen := range s.d.Delivered {
 		for id, t := range seen {
-			if unix-t >= int64(deliveredRetention/time.Second) {
+			if t <= deliveredCutoff {
 				delete(seen, id)
+				prunedDelivered = true
 			}
 		}
 		if len(seen) == 0 {
 			delete(s.d.Delivered, uid)
 		}
 	}
+	var rmTickets []string
 	for h, tk := range s.d.Tickets {
 		if tk.ExpiresAt <= unix-int64(7*24*time.Hour/time.Second) { // keep expired tickets a week for denial audits
 			delete(s.d.Tickets, h)
+			rmTickets = append(rmTickets, h)
 		}
 	}
+	var rmTokens []string
 	for h, t := range s.d.Tokens {
 		if t.ExpiresAt <= unix {
 			delete(s.d.Tokens, h)
+			rmTokens = append(rmTokens, h)
 		}
 	}
-	s.saveLocked()
+	for _, uid := range changedOutbox {
+		s.saveOutboxLocked(uid)
+	}
+	if len(rmTickets) > 0 || len(rmTokens) > 0 || prunedDelivered {
+		cutoff := int64(0)
+		if prunedDelivered {
+			cutoff = deliveredCutoff
+		}
+		s.deleteTicketsAndTokensLocked(rmTickets, rmTokens, cutoff)
+	}
 	return kicked
 }
 
