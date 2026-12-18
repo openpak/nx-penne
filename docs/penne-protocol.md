@@ -147,7 +147,8 @@ firmware shows:
   `topic.subscription` operation with a **10-second** confirmation deadline
   [firmware, `0xDD980`], which is the one timeout in this protocol with
   evidence behind it.
-- DAPresence (0x1b), Reset (0x0d), PowerState (0x0e), Nack (0x18),
+- PowerState (0x0e): field 0 is a `uint16` enum with FlatBuffers default `0` (`0`/omitted = `Awake`, `1` = `Sleep`) [firmware]; the console waits 10 s for `Ack("Awake")` / `Ack("Sleep")`.
+- DAPresence (0x1b), Reset (0x0d), Nack (0x18),
   SubscriptionList (0x19), Onset (0x21), DenySubscribe (0x23), TopicRead
   (0x24), MyAccountMessageRequest (0x1d), SubscriptionUpdated (0x1f): partial
   shapes only [firmware]; see the decoder's field readers in

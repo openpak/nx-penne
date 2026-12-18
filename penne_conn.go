@@ -133,8 +133,8 @@ func (s *server) frontlineHeldOpen(w http.ResponseWriter, r *http.Request, rec *
 	s.penneHub.attach(sess)
 	defer s.penneHub.detach(sess)
 	defer cancel()
-	log.Printf("[nx-penne] penne frontline: open user=%s device=%s proto=%s te=%v len=%d",
-		redact.Tag(sess.user), redact.Tag(rec.DeviceID), r.Proto, r.TransferEncoding, r.ContentLength)
+	log.Printf("[nx-penne] penne frontline: open user=%s device=%s proto=%s te=%v len=%d asleep=%v",
+		redact.Tag(sess.user), redact.Tag(rec.DeviceID), r.Proto, r.TransferEncoding, r.ContentLength, sess.asleep.Load())
 
 	// The console reads exactly one message here, with a 70-second deadline,
 	// and accepts only HandoverResult or Reset (RVA 0xd9730): everything else
@@ -242,8 +242,8 @@ func (s *server) frontlineStream(w http.ResponseWriter, r *http.Request, rec *pe
 	sess.asleep.Store(isSleepPowerState(r.Header.Get("X-Power-State")))
 	s.penneHub.attach(sess)
 	defer s.penneHub.detach(sess)
-	log.Printf("[nx-penne] penne frontline: open (stream) user=%s device=%s proto=%s te=%v",
-		redact.Tag(sess.user), redact.Tag(rec.DeviceID), r.Proto, r.TransferEncoding)
+	log.Printf("[nx-penne] penne frontline: open (stream) user=%s device=%s proto=%s te=%v asleep=%v",
+		redact.Tag(sess.user), redact.Tag(rec.DeviceID), r.Proto, r.TransferEncoding, sess.asleep.Load())
 
 	// Reader: the client's frames arrive as chunked request-body bytes.
 	body := newChunkReader(brw.Reader)
@@ -699,17 +699,17 @@ func (s *server) penneDispatch(sess *penneSession, frame []byte) {
 		log.Printf("[nx-penne] penne: %s %s from user=%s", env.TypeName(), redact.IDs(name), redact.Tag(sess.user))
 		sess.ack(name)
 
-	case penne.TypePowerState: // 0x0e: one string, "Awake" or "Asleep"
+	case penne.TypePowerState: // 0x0e: uint16 enum field 0 (default 0=Awake, 1=Sleep)
 		state := ""
 		if payload, ok := env.Payload(); ok {
-			state, _ = payload.String(0)
+			state, _ = penne.ParsePowerState(payload)
 		}
 		if state == "" {
 			store.unknownType.Add(1)
 			log.Printf("[nx-penne] penne: PowerState without a state%s", frameHex(frame))
 			return
 		}
-		// The console sends "Awake" or "Sleep" and waits for that same word.
+		// The console sends 0 (Awake) or 1 (Sleep) and waits 10 s for Ack("Awake" / "Sleep").
 		log.Printf("[nx-penne] penne: power state %s user=%s", state, redact.Tag(sess.user))
 		sess.ack(state)
 		s.penneSetPowerState(sess, state)

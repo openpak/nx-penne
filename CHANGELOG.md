@@ -1,5 +1,10 @@
 # Changelog: nx-penne
 
+## v0.3.7 — 2026-12-18
+
+- Decode inbound `PowerState` (`0x0e`) payload field 0 as a `uint16` enum (`0`/omitted = `"Awake"`, `1` = `"Sleep"`, matching Horizon `npns`) instead of a string, so real Switch consoles receive `Ack("Awake")` / `Ack("Sleep")` and sleep suppression actually engages on sleep transitions (`openpak/prds#611`).
+- Log `asleep=<bool>` on frontline open (`X-Power-State`).
+
 ## v0.3.6 — 2026-12-17
 
 - Normalize high-churn Penne sections (`penne_tickets`, `penne_tokens`, `penne_outbox`, `penne_delivered`) out of the monolithic `penne_state` (`id=1`) JSONB document with automatic one-time migration on startup, and stop `Sweep()` from writing to Postgres when nothing expired or changed (eliminates continuous multi-MB TOAST rewrites and autovacuum I/O churn).

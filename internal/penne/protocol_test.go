@@ -379,3 +379,55 @@ func TestAckCarriesTheNameAsAString(t *testing.T) {
 		t.Fatalf("ack string = %q (ok=%v)", got, ok)
 	}
 }
+
+// PowerState (0x0e) carries a uint16 enum in field 0 with FlatBuffers default 0:
+// absent or 0 is Awake, 1 is Sleep, and anything else is rejected.
+func TestParsePowerState(t *testing.T) {
+	cases := []struct {
+		name  string
+		frame []byte
+		want  string
+		ok    bool
+	}{
+		{name: "awake default omitted", frame: BuildPowerState(PowerStateAwake), want: "Awake", ok: true},
+		{name: "sleep uint16 1", frame: BuildPowerState(PowerStateSleep), want: "Sleep", ok: true},
+		{name: "unknown uint16 2", frame: BuildPowerState(2), want: "", ok: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env, err := DecodeEnvelope(tc.frame)
+			if err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if env.Type() != TypePowerState {
+				t.Fatalf("type = %s, want PowerState", env.TypeName())
+			}
+			payload, ok := env.Payload()
+			if !ok {
+				t.Fatal("missing payload table")
+			}
+			got, ok := ParsePowerState(payload)
+			if ok != tc.ok || got != tc.want {
+				t.Fatalf("ParsePowerState = (%q, %v), want (%q, %v)", got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+
+	// Explicit uint16(0) in field 0 also decodes as Awake.
+	b := NewBuilder(64)
+	b.StartTable(1)
+	b.PrependU16Slot(0, PowerStateAwake)
+	env, err := DecodeEnvelope(b.FinishEnvelope(TypePowerState, b.EndTable()))
+	if err != nil {
+		t.Fatalf("decode explicit 0: %v", err)
+	}
+	payload, _ := env.Payload()
+	if got, ok := ParsePowerState(payload); !ok || got != "Awake" {
+		t.Fatalf("explicit 0: got (%q, %v), want (\"Awake\", true)", got, ok)
+	}
+
+	// Malformed payload table must not be treated as default Awake.
+	if got, ok := ParsePowerState(Table{buf: Buffer{0, 0, 0, 0}, pos: 0}); ok || got != "" {
+		t.Fatalf("malformed table: got (%q, %v), want (\"\", false)", got, ok)
+	}
+}

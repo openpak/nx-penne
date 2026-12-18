@@ -317,6 +317,21 @@ func (t Table) VectorTable(id, i int) (Table, bool) {
 	return Table{buf: t.buf, pos: next}, true
 }
 
+// hasValidVTable reports whether t points at a bounds-checked FlatBuffers
+// vtable, distinguishing an absent default field from a malformed table.
+func (t Table) hasValidVTable() bool {
+	if t.pos < 0 || t.pos+4 > len(t.buf) {
+		return false
+	}
+	vtRel := int(int32(binary.LittleEndian.Uint32(t.buf[t.pos:])))
+	vpos := t.pos - vtRel
+	if vpos < 0 || vpos+4 > len(t.buf) {
+		return false
+	}
+	vsize := int(binary.LittleEndian.Uint16(t.buf[vpos:]))
+	return vsize >= 4 && vpos+vsize <= len(t.buf)
+}
+
 // fieldOff returns the field data's offset from the table start.
 func (t Table) fieldOff(id int) (int, bool) {
 	if t.pos < 0 || t.pos+4 > len(t.buf) {
@@ -1050,4 +1065,43 @@ func ParseMessage(payload Table) (Message, bool) {
 		m.Tag, _ = meta.String(4)
 	}
 	return m, true
+}
+
+// PowerState (0x0e) enum values sent by Horizon npns in payload field 0 as a
+// uint16 with FlatBuffers default 0. When Awake (0), the builder omits field 0
+// so the table carries an empty vtable; when Sleep (1), field 0 holds uint16(1).
+// The console expects an Ack carrying the corresponding word ("Awake" / "Sleep").
+const (
+	PowerStateAwake uint16 = 0
+	PowerStateSleep uint16 = 1
+)
+
+// ParsePowerState decodes a PowerState (0x0e) payload table into its state and
+// Ack word ("Awake" or "Sleep").
+func ParsePowerState(payload Table) (string, bool) {
+	if !payload.hasValidVTable() {
+		return "", false
+	}
+	code, _ := payload.U16(0) // absent field is FlatBuffers default 0 (Awake)
+	switch code {
+	case PowerStateAwake:
+		return "Awake", true
+	case PowerStateSleep:
+		return "Sleep", true
+	default:
+		return "", false
+	}
+}
+
+// BuildPowerState encodes a PowerState (0x0e) envelope matching Horizon npns:
+// field 0 is omitted when code is the default 0 (Awake) and written as uint16
+// otherwise.
+func BuildPowerState(code uint16) []byte {
+	b := NewBuilder(64)
+	b.StartTable(1)
+	if code != 0 {
+		b.PrependU16Slot(0, code)
+	}
+	payload := b.EndTable()
+	return b.FinishEnvelope(TypePowerState, payload)
 }

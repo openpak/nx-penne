@@ -42,12 +42,12 @@ func TestAckTakesThePriorityPathAndIsNeverQueued(t *testing.T) {
 }
 
 func buildPowerStateFrame(state string) []byte {
-	b := penne.NewBuilder(64 + len(state))
-	s := b.CreateString(state)
-	b.StartTable(1)
-	b.PrependUOffsetSlot(0, s)
-	payload := b.EndTable()
-	return b.FinishEnvelope(penne.TypePowerState, payload)
+	switch state {
+	case "Sleep":
+		return penne.BuildPowerState(penne.PowerStateSleep)
+	default:
+		return penne.BuildPowerState(penne.PowerStateAwake)
+	}
 }
 
 func buildDAPresenceFrame(device, user string, stateByte uint8, appID string) []byte {
