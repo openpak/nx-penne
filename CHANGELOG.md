@@ -1,5 +1,9 @@
 # Changelog: nx-penne
 
+## Unreleased
+
+- Isolate and prune shared sentinel device identities (`openpak/prds#707`): ignore `openpak-device` and all-zero blanked-PRODINFO `did` values in `deviceIDFromUA`, `Register`, `NoteAccount`, `BindConsole`, `Adopt`, `ConsoleAssoc`, `ResolveUser`, `AssocForDevice`, and `AssocIDForUser`, and automatically prune any legacy sentinel entries from `penne_state` on startup so unrelated consoles cannot cross-link accounts or inherit each other's `pushmo` tasks.
+
 ## v0.3.7 — 2026-12-18
 
 - Decode inbound `PowerState` (`0x0e`) payload field 0 as a `uint16` enum (`0`/omitted = `"Awake"`, `1` = `"Sleep"`, matching Horizon `npns`) instead of a string, so real Switch consoles receive `Ack("Awake")` / `Ack("Sleep")` and sleep suppression actually engages on sleep transitions (`openpak/prds#611`).

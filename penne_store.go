@@ -185,6 +185,12 @@ func hashCred(v string) string {
 // device leaves the old pair alone (consoles re-bootstrap with fresh ids; the
 // old one stays valid until revoked or expired).
 func (s *penneStore) Register(deviceID, userID, nsaID string, now time.Time) (id, password string) {
+	if isSharedDeviceID(deviceID) {
+		deviceID = ""
+	}
+	if isSharedDeviceID(userID) {
+		userID = ""
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	id = "p" + randHex(16)
@@ -214,6 +220,9 @@ func (s *penneStore) Register(deviceID, userID, nsaID string, now time.Time) (id
 func (s *penneStore) NoteAccount(assocID, accountID, userID string) {
 	if assocID == "" || accountID == "" {
 		return
+	}
+	if isSharedDeviceID(userID) {
+		userID = ""
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -342,7 +351,7 @@ func (s *penneStore) NextSyncProbe() uint64 {
 // on a login where the console was already bound, which is the ordinary case
 // for a console that has been signed in for days.
 func (s *penneStore) BindConsole(certID, userID string) {
-	if certID == "" || userID == "" || certID == userID {
+	if isSharedDeviceID(certID) || isSharedDeviceID(userID) || certID == userID {
 		return
 	}
 	s.mu.Lock()
@@ -378,6 +387,9 @@ func (s *penneStore) BindConsole(certID, userID string) {
 // are keyed by the user they were made for, which is the certificate itself until a profile
 // binds it, then the BAAS user it resolved to.
 func (s *penneStore) ConsoleAssoc(cert string) string {
+	if isSharedDeviceID(cert) {
+		return ""
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, k := range []string{cert, s.d.ConsoleUsers[cert]} {
@@ -391,6 +403,9 @@ func (s *penneStore) ConsoleAssoc(cert string) string {
 // ResolveUser maps a device certificate onto the account signed in on it, and
 // leaves a real account id alone.
 func (s *penneStore) ResolveUser(id string) string {
+	if isSharedDeviceID(id) {
+		return ""
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if u := s.d.ConsoleUsers[id]; u != "" {
@@ -410,9 +425,12 @@ func (s *penneStore) ResolveUser(id string) string {
 // until the console later presents its password on /v1/login_tickets with a valid token,
 // at which point the password is bound once and cannot be overwritten.
 func (s *penneStore) Adopt(id, password, deviceID, userID string, now time.Time) (*penneAssoc, bool) {
+	if isSharedDeviceID(deviceID) {
+		deviceID = ""
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if id == "" || userID == "" {
+	if id == "" || isSharedDeviceID(userID) {
 		return nil, false
 	}
 	if a := s.d.Assocs[id]; a != nil {
@@ -674,6 +692,9 @@ func (s *penneStore) AssocByID(id string) *penneAssoc {
 
 // AssocIDForUser names the newest registration bound to an account.
 func (s *penneStore) AssocIDForUser(userID string) string {
+	if isSharedDeviceID(userID) {
+		return ""
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.d.ByUser[userID]
@@ -682,12 +703,60 @@ func (s *penneStore) AssocIDForUser(userID string) string {
 // AssocForDevice answers "which registration did this console mint" for
 // surfaces that authenticate by device (delete-account cleanup, tests).
 func (s *penneStore) AssocForDevice(deviceID string) *penneAssoc {
+	if isSharedDeviceID(deviceID) {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if id := s.d.ByDevice[deviceID]; id != "" {
 		return s.d.Assocs[id]
 	}
 	return nil
+}
+
+// pruneSharedSentinels removes any persisted shared/sentinel identity mappings
+// ("openpak-device", all-zero blanked-PRODINFO dids) loaded from older state.
+func (d *penneData) pruneSharedSentinels() int {
+	removed := 0
+	for k := range d.ByDevice {
+		if isSharedDeviceID(k) {
+			delete(d.ByDevice, k)
+			removed++
+		}
+	}
+	for k := range d.ByUser {
+		if isSharedDeviceID(k) {
+			delete(d.ByUser, k)
+			removed++
+		}
+	}
+	for k := range d.ConsoleUsers {
+		if isSharedDeviceID(k) {
+			delete(d.ConsoleUsers, k)
+			removed++
+		}
+	}
+	for _, a := range d.Assocs {
+		if a == nil {
+			continue
+		}
+		if a.DeviceID != "" && isSharedDeviceID(a.DeviceID) {
+			a.DeviceID = ""
+			removed++
+		}
+		if a.UserID != "" && isSharedDeviceID(a.UserID) {
+			a.UserID = ""
+			removed++
+		}
+	}
+	for acct, u := range d.AccountUsers {
+		if isSharedDeviceID(u) {
+			delete(d.AccountUsers, acct)
+			delete(d.AccountProven, acct)
+			removed++
+		}
+	}
+	return removed
 }
 
 // RecordPushChannel persists what /1.0.0/push_channels used to echo and forget.

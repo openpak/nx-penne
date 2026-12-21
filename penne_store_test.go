@@ -421,3 +421,77 @@ func TestSessionResolvesACertificateTicketToItsAccount(t *testing.T) {
 		t.Errorf("an account ticket must be left alone, got %s", got)
 	}
 }
+
+// Regression (openpak/prds#707): non-unique sentinel device identities ("openpak-device"
+// and blanked-PRODINFO all-zero dids) must never enter ConsoleUsers/ByDevice/ByUser,
+// resolve onto another console's registration, or survive startup pruning.
+func TestSharedSentinelDeviceIDsIsolatedAndPruned(t *testing.T) {
+	if got := deviceIDFromUA("NintendoSDK Firmware/23.0.1 (platform:NX; did:0000000000000000; eid:lp1)"); got != "" {
+		t.Fatalf("all-zero UA did = %q, want empty", got)
+	}
+	if got := deviceIDFromUA("NintendoSDK Firmware/23.0.1 (platform:NX; did:6265ca40780b1c0d; eid:lp1)"); got != "6265ca40780b1c0d" {
+		t.Fatalf("real UA did = %q", got)
+	}
+
+	s := newPenneStore()
+	now := time.Now()
+	id1, _ := s.Register("0000000000000000", "openpak-device", "", now)
+	if a := s.AssocByID(id1); a == nil || a.DeviceID != "" || a.UserID != "" {
+		t.Fatalf("sentinel Register stored %+v, want empty DeviceID and UserID", a)
+	}
+	if got := s.AssocForDevice("0000000000000000"); got != nil {
+		t.Fatalf("AssocForDevice(all-zero) = %+v, want nil", got)
+	}
+	if got := s.AssocIDForUser("openpak-device"); got != "" {
+		t.Fatalf("AssocIDForUser(openpak-device) = %q, want empty", got)
+	}
+
+	s.BindConsole("openpak-device", "user-a")
+	s.BindConsole("0000000000000000", "user-b")
+	if got := s.ResolveUser("openpak-device"); got != "" {
+		t.Fatalf("ResolveUser(openpak-device) = %q, want empty", got)
+	}
+	if got := s.ConsoleAssoc("openpak-device"); got != "" {
+		t.Fatalf("ConsoleAssoc(openpak-device) = %q, want empty", got)
+	}
+	if _, ok := s.Adopt("p-adopt", "pw", "0000000000000000", "openpak-device", now); ok {
+		t.Fatal("Adopt with sentinel user succeeded, want false")
+	}
+
+	// Simulate legacy poisoned state from Postgres and verify pruneSharedSentinels cleans it.
+	s.d.ByDevice["0000000000000000"] = id1
+	s.d.ByDevice["real-dev"] = "p-real"
+	s.d.ByUser["openpak-device"] = id1
+	s.d.ConsoleUsers["openpak-device"] = "user-a"
+	s.d.ConsoleUsers["cert-real"] = "user-real"
+	s.d.Assocs[id1].DeviceID = "0000000000000000"
+	s.d.Assocs[id1].UserID = "openpak-device"
+	s.d.AccountUsers["acct-poison"] = "openpak-device"
+	s.d.AccountProven["acct-poison"] = true
+	s.d.AccountUsers["acct-real"] = "user-real"
+
+	if n := s.d.pruneSharedSentinels(); n == 0 {
+		t.Fatal("pruneSharedSentinels pruned 0 entries, want > 0")
+	}
+	if _, ok := s.d.ByDevice["0000000000000000"]; ok {
+		t.Error("all-zero ByDevice survived prune")
+	}
+	if s.d.ByDevice["real-dev"] != "p-real" {
+		t.Error("real ByDevice was removed")
+	}
+	if _, ok := s.d.ConsoleUsers["openpak-device"]; ok {
+		t.Error("openpak-device ConsoleUsers survived prune")
+	}
+	if s.d.ConsoleUsers["cert-real"] != "user-real" {
+		t.Error("real ConsoleUsers was removed")
+	}
+	if s.d.Assocs[id1].DeviceID != "" || s.d.Assocs[id1].UserID != "" {
+		t.Errorf("assoc sentinel fields survived prune: %+v", s.d.Assocs[id1])
+	}
+	if _, ok := s.d.AccountUsers["acct-poison"]; ok {
+		t.Error("sentinel AccountUsers survived prune")
+	}
+	if s.d.AccountUsers["acct-real"] != "user-real" {
+		t.Error("real AccountUsers was removed")
+	}
+}

@@ -103,6 +103,13 @@ func connectPenneStore(ctx context.Context, dsn, legacyFile string) (*penneStore
 			log.Printf("%s migrated penne_state high-churn sections into keyed tables (%d tickets, %d tokens, %d outbox users, %d delivered users)",
 				logPrefix, len(s.d.Tickets), len(s.d.Tokens), len(s.d.Outbox), len(s.d.Delivered))
 		}
+		if pruned := s.d.pruneSharedSentinels(); pruned > 0 {
+			if err := s.persist(); err != nil {
+				pool.Close()
+				return nil, err
+			}
+			log.Printf("%s pruned %d shared/sentinel device mapping(s) on startup", logPrefix, pruned)
+		}
 	default:
 		// No row (pgx.ErrNoRows): first start on this database. Import the old file once.
 		if b, rerr := os.ReadFile(legacyFile); legacyFile != "" && rerr == nil {

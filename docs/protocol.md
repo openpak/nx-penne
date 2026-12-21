@@ -43,3 +43,10 @@ devices `OFFLINE` on sleep transition, stops renewing, and suppresses non-`OFFLI
 `DAPresence` frames until Awake (or a fresh awake connection) so suspended games
 do not accrue play sessions overnight. With the core away, a frontline still connects
 (lock unknown) and alerts are allowed.
+
+Non-unique sentinel device identities (`openpak-device` from certless `dauth` fallbacks and
+all-zero `did` values from blanked PRODINFO User-Agents) are ignored by `Register`,
+`BindConsole`, `Adopt`, `ConsoleAssoc`, `ResolveUser`, `AssocForDevice`, and `AssocIDForUser`
+so unrelated consoles can never collide onto one Penne registration or cross-contaminate
+`nx-shop` `pushmo` lookups; any previously persisted sentinel entries in `penne_state` are
+pruned automatically on startup.

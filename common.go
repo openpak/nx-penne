@@ -51,6 +51,22 @@ func (s *server) bearer(r *http.Request) map[string]any {
 	return c
 }
 
+// isSharedDeviceID reports non-unique sentinel identities that must never be stored in
+// ConsoleUsers, ByDevice, or ByUser (openpak/prds#707): empty strings, dauth's certless
+// fallback ("openpak-device"), and blanked-PRODINFO all-zero device IDs ("0000000000000000").
+func isSharedDeviceID(id string) bool {
+	id = strings.TrimSpace(id)
+	if id == "" || strings.EqualFold(id, "openpak-device") {
+		return true
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] != '0' {
+			return false
+		}
+	}
+	return true
+}
+
 // deviceIDFromUA pulls the console's own device id out of the SDK's User-Agent,
 // which is where the SDK puts it: "NintendoSDK Firmware/<ver> (platform:NX; did:<hex>; eid:lp1)".
 func deviceIDFromUA(ua string) string {
@@ -61,6 +77,9 @@ func deviceIDFromUA(ua string) string {
 	rest := ua[i+len("did:"):]
 	if j := strings.IndexAny(rest, "; )"); j >= 0 {
 		rest = rest[:j]
+	}
+	if isSharedDeviceID(rest) {
+		return ""
 	}
 	return rest
 }
