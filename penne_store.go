@@ -715,17 +715,28 @@ func (s *penneStore) AssocForDevice(deviceID string) *penneAssoc {
 }
 
 // pruneSharedSentinels removes any persisted shared/sentinel identity mappings
-// ("openpak-device", all-zero blanked-PRODINFO dids) loaded from older state.
+// ("openpak-device", all-zero blanked-PRODINFO dids) loaded from older state,
+// and clears AccountIDs on associations that were previously keyed by a shared
+// sentinel so legacy cross-console contamination cannot linger in UsersOn / pushmo.
 func (d *penneData) pruneSharedSentinels() int {
 	removed := 0
-	for k := range d.ByDevice {
+	sentinelAssocs := map[string]bool{}
+	sentinelUserAssocs := map[string]bool{}
+	for k, id := range d.ByDevice {
 		if isSharedDeviceID(k) {
+			if id != "" {
+				sentinelAssocs[id] = true
+			}
 			delete(d.ByDevice, k)
 			removed++
 		}
 	}
-	for k := range d.ByUser {
+	for k, id := range d.ByUser {
 		if isSharedDeviceID(k) {
+			if id != "" {
+				sentinelAssocs[id] = true
+				sentinelUserAssocs[id] = true
+			}
 			delete(d.ByUser, k)
 			removed++
 		}
@@ -736,16 +747,26 @@ func (d *penneData) pruneSharedSentinels() int {
 			removed++
 		}
 	}
-	for _, a := range d.Assocs {
+	for id, a := range d.Assocs {
 		if a == nil {
 			continue
 		}
 		if a.DeviceID != "" && isSharedDeviceID(a.DeviceID) {
 			a.DeviceID = ""
+			sentinelAssocs[id] = true
 			removed++
 		}
 		if a.UserID != "" && isSharedDeviceID(a.UserID) {
 			a.UserID = ""
+			sentinelAssocs[id] = true
+			sentinelUserAssocs[id] = true
+			removed++
+		} else if sentinelUserAssocs[id] && a.UserID != "" {
+			a.UserID = ""
+			removed++
+		}
+		if sentinelAssocs[id] && len(a.AccountIDs) > 0 {
+			a.AccountIDs = nil
 			removed++
 		}
 	}

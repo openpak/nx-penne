@@ -458,16 +458,27 @@ func TestSharedSentinelDeviceIDsIsolatedAndPruned(t *testing.T) {
 		t.Fatal("Adopt with sentinel user succeeded, want false")
 	}
 
-	// Simulate legacy poisoned state from Postgres and verify pruneSharedSentinels cleans it.
-	s.d.ByDevice["0000000000000000"] = id1
+	// Simulate legacy poisoned state from Postgres and verify pruneSharedSentinels cleans it,
+	// including cross-console AccountIDs attached to sentinel-keyed associations.
+	id2, _ := s.Register("real-dev-2", "user-cert-a", "", now)
+	idClean, _ := s.Register("real-dev-clean", "user-clean", "", now)
+	s.d.Assocs[idClean].AccountIDs = []string{"acct-clean"}
+	s.d.AccountUsers["acct-clean"] = "user-clean"
+
+	s.d.ByDevice["0000000000000000"] = id2
 	s.d.ByDevice["real-dev"] = "p-real"
 	s.d.ByUser["openpak-device"] = id1
 	s.d.ConsoleUsers["openpak-device"] = "user-a"
 	s.d.ConsoleUsers["cert-real"] = "user-real"
 	s.d.Assocs[id1].DeviceID = "0000000000000000"
-	s.d.Assocs[id1].UserID = "openpak-device"
+	s.d.Assocs[id1].UserID = "user-a" // simulates legacy BindConsole("openpak-device", "user-a")
+	s.d.Assocs[id1].AccountIDs = []string{"acct-a", "acct-b"}
+	s.d.Assocs[id2].DeviceID = "0000000000000000"
+	s.d.Assocs[id2].AccountIDs = []string{"acct-a", "acct-b"}
 	s.d.AccountUsers["acct-poison"] = "openpak-device"
 	s.d.AccountProven["acct-poison"] = true
+	s.d.AccountUsers["acct-a"] = "user-a"
+	s.d.AccountUsers["acct-b"] = "user-b"
 	s.d.AccountUsers["acct-real"] = "user-real"
 
 	if n := s.d.pruneSharedSentinels(); n == 0 {
@@ -485,8 +496,17 @@ func TestSharedSentinelDeviceIDsIsolatedAndPruned(t *testing.T) {
 	if s.d.ConsoleUsers["cert-real"] != "user-real" {
 		t.Error("real ConsoleUsers was removed")
 	}
-	if s.d.Assocs[id1].DeviceID != "" || s.d.Assocs[id1].UserID != "" {
-		t.Errorf("assoc sentinel fields survived prune: %+v", s.d.Assocs[id1])
+	if s.d.Assocs[id1].DeviceID != "" || s.d.Assocs[id1].UserID != "" || len(s.d.Assocs[id1].AccountIDs) != 0 {
+		t.Errorf("sentinel-user assoc survived prune: %+v", s.d.Assocs[id1])
+	}
+	if s.d.Assocs[id2].DeviceID != "" || s.d.Assocs[id2].UserID != "user-cert-a" || len(s.d.Assocs[id2].AccountIDs) != 0 {
+		t.Errorf("sentinel-device assoc prune mismatch: %+v", s.d.Assocs[id2])
+	}
+	if got := s.UsersOn(id2); len(got) != 0 {
+		t.Errorf("UsersOn(sentinel-device assoc) = %v, want empty", got)
+	}
+	if got := s.UsersOn(idClean); len(got) != 1 || got[0] != "user-clean" {
+		t.Errorf("UsersOn(clean assoc) = %v, want [user-clean]", got)
 	}
 	if _, ok := s.d.AccountUsers["acct-poison"]; ok {
 		t.Error("sentinel AccountUsers survived prune")

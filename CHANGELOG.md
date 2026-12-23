@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Isolate and prune shared sentinel device identities (`openpak/prds#707`): ignore `openpak-device` and all-zero blanked-PRODINFO `did` values in `deviceIDFromUA`, `Register`, `NoteAccount`, `BindConsole`, `Adopt`, `ConsoleAssoc`, `ResolveUser`, `AssocForDevice`, and `AssocIDForUser`, and automatically prune any legacy sentinel entries from `penne_state` on startup so unrelated consoles cannot cross-link accounts or inherit each other's `pushmo` tasks.
+- Isolate and prune shared sentinel device identities (`openpak/prds#707`): ignore `openpak-device` and all-zero blanked-PRODINFO `did` values in `deviceIDFromUA`, `Register`, `NoteAccount`, `BindConsole`, `Adopt`, `ConsoleAssoc`, `ResolveUser`, `AssocForDevice`, and `AssocIDForUser`, and automatically prune any legacy sentinel entries (including `AccountIDs` on associations previously linked to a shared sentinel) from `penne_state` on startup so unrelated consoles cannot cross-link accounts or inherit each other's `pushmo` tasks.
 
 ## v0.3.7 — 2026-12-18
 

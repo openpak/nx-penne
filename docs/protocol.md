@@ -48,5 +48,6 @@ Non-unique sentinel device identities (`openpak-device` from certless `dauth` fa
 all-zero `did` values from blanked PRODINFO User-Agents) are ignored by `Register`,
 `BindConsole`, `Adopt`, `ConsoleAssoc`, `ResolveUser`, `AssocForDevice`, and `AssocIDForUser`
 so unrelated consoles can never collide onto one Penne registration or cross-contaminate
-`nx-shop` `pushmo` lookups; any previously persisted sentinel entries in `penne_state` are
-pruned automatically on startup.
+`nx-shop` `pushmo` lookups; any previously persisted sentinel entries (and the `AccountIDs`
+lists on associations previously linked to a shared sentinel) in `penne_state` are pruned
+automatically on startup.
