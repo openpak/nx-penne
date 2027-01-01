@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -196,22 +197,40 @@ func (s *server) bindToken(tok, userID string) bool {
 }
 
 // deviceMessage writes one message to every live connection of one registration: the penne
-// id the caller kept, else the registration made under a device certificate (nx-baas moon.go
-// pctlPush, for consoles paired before their token was kept).
+// id the caller kept, else every registration bound to or holding a profile of dauthUser
+// (nx-baas moon.go pctlPush and HOME Chat lhub_lamp pushes on multi-profile consoles).
 func (s *server) deviceMessage(penneID, dauthUser, name, receivers, body string) (string, int) {
-	if penneID == "" && dauthUser != "" {
-		penneID = s.notifStore().AssocIDForUser(dauthUser)
+	explicitPenne := penneID != ""
+	var regs []string
+	if explicitPenne {
+		regs = []string{penneID}
+	} else if dauthUser != "" {
+		if id := s.notifStore().AssocIDForUser(dauthUser); id != "" {
+			penneID = id
+			regs = append(regs, id)
+		}
+		for _, id := range s.notifStore().RegistrationsFor(dauthUser) {
+			if !slices.Contains(regs, id) {
+				if penneID == "" {
+					penneID = id
+				}
+				regs = append(regs, id)
+			}
+		}
 	}
-	if penneID == "" {
+	if len(regs) == 0 && (explicitPenne || dauthUser == "") {
 		return "", 0
 	}
 	frame := pushFrame(name, receivers, body, uint64(time.Now().Unix()))
 	h := s.notifHub()
 	h.mu.Lock()
 	var live []*penneSession
-	for _, list := range h.sessions {
+	seen := make(map[*penneSession]bool)
+	for u, list := range h.sessions {
 		for _, sess := range list {
-			if sess.penneID == penneID {
+			match := slices.Contains(regs, sess.penneID) || (!explicitPenne && dauthUser != "" && u == dauthUser)
+			if match && !seen[sess] {
+				seen[sess] = true
 				live = append(live, sess)
 			}
 		}
@@ -220,5 +239,7 @@ func (s *server) deviceMessage(penneID, dauthUser, name, receivers, body string)
 	for _, sess := range live {
 		sess.offer("", frame)
 	}
+	log.Printf("[nx-penne] device message %s -> receivers=%s user=%s penne=%s: %d connection(s)",
+		redact.IDs(name), redact.IDs(receivers), redact.Tag(dauthUser), redact.Tag(penneID), len(live))
 	return penneID, len(live)
 }

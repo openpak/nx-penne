@@ -191,6 +191,15 @@ func TestPenneAPI(t *testing.T) {
 		t.Fatalf("device message = %d %s", w.Code, w.Body)
 	}
 
+	// Secondary profile bound via NoteAccount on a shared console also receives device messages.
+	s.notifStore().NoteAccount(cid, "00000000000000000000000000000002", "u-second")
+	w = penneAPIDo(t, s, "POST", "/internal/penne/device-messages", `{"dauth_user":"u-second","name":"lhub_lamp","receivers":"home","body":"{}"}`)
+	var dm2 nxapi.DeviceResult
+	json.Unmarshal(w.Body.Bytes(), &dm2)
+	if w.Code != 200 || dm2.PenneID != cid || dm2.Connections != 1 {
+		t.Fatalf("multi-profile device message = %d %s", w.Code, w.Body)
+	}
+
 	if w = penneAPIDo(t, s, "POST", "/internal/penne/broadcasts", `{"name":"versionlist2","receivers":"versionlist2","body":"{}"}`); w.Code != 200 || !strings.Contains(w.Body.String(), `"connections":`) || strings.Contains(w.Body.String(), `"connections":0`) {
 		t.Fatalf("broadcast = %d %s", w.Code, w.Body)
 	}
