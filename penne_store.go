@@ -823,17 +823,43 @@ func (s *penneStore) RecordPushChannel(userID, deviceAcct, service, deviceToken 
 // registrations that accumulated unrelated consoles before sentinel isolation).
 const maxAccountsPerConsoleAssoc = 16
 
-// pruneContaminatedAssocs removes any legacy association that accumulated more
-// console profiles than one physical Switch can hold, along with its tickets
-// and tokens so affected consoles receive 401 and mint clean per-console ids.
-func (d *penneData) pruneContaminatedAssocs() (removedAssocs int, rmTickets, rmTokens []string) {
+// knownContaminatedAssocs lists legacy shared registrations that accumulated
+// hundreds of unrelated consoles prior to sentinel isolation and must remain
+// permanently tombstoned even if re-adopted before tombstoning deployed.
+var knownContaminatedAssocs = map[string]bool{
+	"p709f4c4d5ae43ade82e76b5f22c155e8": true,
+}
+
+// pruneContaminatedAssocs permanently tombstones any legacy association that
+// accumulated more console profiles than one physical Switch can hold (or is a
+// known legacy shared id), deleting its tickets and tokens while keeping a
+// revoked passwordless record in Assocs. Keeping the tombstone blocks Adopt()
+// and /v1/login_tickets (401) while letting POST /v1/penne_ids mint each
+// console its own fresh private registration (HasPasswordAssoc == false).
+func (d *penneData) pruneContaminatedAssocs(now time.Time) (removedAssocs int, rmTickets, rmTokens []string) {
 	bad := map[string]bool{}
 	for id, a := range d.Assocs {
-		if a != nil && len(a.AccountIDs) > maxAccountsPerConsoleAssoc {
-			bad[id] = true
-			delete(d.Assocs, id)
-			removedAssocs++
+		if a == nil {
+			continue
 		}
+		contaminated := len(a.AccountIDs) > maxAccountsPerConsoleAssoc || knownContaminatedAssocs[id]
+		if !contaminated {
+			continue
+		}
+		needsTombstone := a.RevokedAt == 0 || a.PasswordHash != "" || len(a.AccountIDs) > 0 || a.UserID != "" || a.DeviceID != "" || a.NsaID != ""
+		if !needsTombstone {
+			continue
+		}
+		bad[id] = true
+		a.PasswordHash = ""
+		a.UserID = ""
+		a.DeviceID = ""
+		a.NsaID = ""
+		a.AccountIDs = nil
+		if a.RevokedAt == 0 {
+			a.RevokedAt = now.Unix()
+		}
+		removedAssocs++
 	}
 	if removedAssocs == 0 {
 		return 0, nil, nil

@@ -110,7 +110,7 @@ func connectPenneStore(ctx context.Context, dsn, legacyFile string) (*penneStore
 			}
 			log.Printf("%s pruned %d shared/sentinel device mapping(s) on startup", logPrefix, pruned)
 		}
-		if removedAssocs, rmTickets, rmTokens := s.d.pruneContaminatedAssocs(); removedAssocs > 0 {
+		if removedAssocs, rmTickets, rmTokens := s.d.pruneContaminatedAssocs(time.Now()); removedAssocs > 0 {
 			if err := s.persist(); err != nil {
 				pool.Close()
 				return nil, err

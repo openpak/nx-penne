@@ -50,8 +50,9 @@ all-zero `did` values from blanked PRODINFO User-Agents) are ignored by `Registe
 so unrelated consoles can never collide onto one Penne registration or cross-contaminate
 `nx-shop` `pushmo` lookups; any previously persisted sentinel entries (and the `AccountIDs`
 lists on associations previously linked to a shared sentinel) as well as legacy shared
-associations with more than 16 accumulated `AccountIDs` are pruned automatically on startup
-along with their tickets and tokens.
+associations with more than 16 accumulated `AccountIDs` are permanently tombstoned (revoked
+and passwordless) on startup along with deleting their tickets and tokens so `Adopt` cannot
+re-adopt them and affected consoles rotate to clean per-console registrations.
 
 Registrations and live login tickets still bound to a device certificate or pre-federation
 account are healed automatically on `BindConsole`, `LinkNSA`, frontline session open, and

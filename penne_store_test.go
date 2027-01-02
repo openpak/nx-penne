@@ -593,12 +593,26 @@ func TestPruneContaminatedAssocs(t *testing.T) {
 	_, goodTicket, _ := s.IssueTicket(goodID, goodPw, now, time.Hour)
 	s.d.Assocs[goodID].AccountIDs = []string{"000000000000000000000000000000aa"}
 
-	removed, rmTickets, rmTokens := s.d.pruneContaminatedAssocs()
+	removed, rmTickets, rmTokens := s.d.pruneContaminatedAssocs(now)
 	if removed != 1 || len(rmTickets) != 1 || len(rmTokens) != 1 {
 		t.Fatalf("pruneContaminatedAssocs = (%d, %d, %d), want (1, 1, 1)", removed, len(rmTickets), len(rmTokens))
 	}
-	if s.KnowsAssoc(badID) {
-		t.Fatal("contaminated assoc survived prune")
+	// Tombstoned association blocks Adopt and login_tickets while allowing
+	// POST /v1/penne_ids rotation (HasPasswordAssoc == false).
+	if s.AssocIfLive(badID) != nil {
+		t.Fatal("contaminated assoc is still live after tombstone")
+	}
+	if s.HasPasswordAssoc(badID) {
+		t.Fatal("tombstoned assoc still reports HasPasswordAssoc=true")
+	}
+	if _, ok := s.Adopt(badID, badPw, "dev-other", "u-other", now); ok {
+		t.Fatal("Adopt re-adopted a tombstoned contaminated assoc")
+	}
+	if _, err := s.CheckAssoc(badID, badPw, now); err == nil {
+		t.Fatal("CheckAssoc accepted a tombstoned contaminated assoc")
+	}
+	if removed2, _, _ := s.d.pruneContaminatedAssocs(now); removed2 != 0 {
+		t.Fatalf("second pruneContaminatedAssocs = %d, want 0", removed2)
 	}
 	if _, err := s.ValidateTicket(goodTicket, "dev-good", now); err != nil {
 		t.Fatalf("clean assoc ticket broken: %v", err)
