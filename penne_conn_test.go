@@ -269,3 +269,120 @@ func TestFrontlineStreamXPowerStateSleepSuppressesFromConnect(t *testing.T) {
 		t.Fatalf("sleeping reconnect leaked presence=%d renewals=%d, want 0/0", gotPresence, gotRenewals)
 	}
 }
+
+func buildSyncCompleteFrame() []byte {
+	b := penne.NewBuilder(64)
+	b.StartTable(0)
+	payload := b.EndTable()
+	return b.FinishEnvelope(penne.TypeSyncComplete, payload)
+}
+
+// A real Switch (carrying X-System-Version) performs HandoverResult -> RootHash
+// -> SyncComplete before entering steady state. Queued deliveries must wait for
+// SyncComplete so a PutRecord frame never arrives in sync state and aborts npns.
+func TestFrontlineWaitsForSyncCompleteBeforeReplayingNotifications(t *testing.T) {
+	old := penneSendEvents
+	penneSendEvents = false
+	t.Cleanup(func() { penneSendEvents = old })
+
+	s, ticket := liveServer(t)
+	var userID string
+	for id := range testCore(s).users {
+		userID = id
+	}
+	if r := s.SubmitNotification(PenneDelivery{
+		ID: "ev-after-sync", UserID: userID, Kind: EventPresenceUpdated,
+		Payload: map[string]any{"friendId": "bbbbbbbbbbbb0002"},
+	}); !r.Accepted {
+		t.Fatalf("submit: %+v", r)
+	}
+
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+
+	hello := penne.AppendFrame(nil, penne.BuildRootHash([]penne.RootEntry{
+		{Name: "c-friends", Digest: make([]byte, 20)},
+	}, 1, 1000, 4600))
+	res, pw, fr := frontlineDialWithHeaders(t, ts, ticket, map[string]string{
+		"X-System-Version": "22.5.0",
+		"X-Power-State":    "awake",
+	}, hello)
+	defer pw.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200", res.StatusCode)
+	}
+	expectGreeting(t, fr)
+
+	// Next frame must be the empty RootHash reply, NOT PutRecord.
+	frame, err := fr.Next()
+	if err != nil {
+		t.Fatalf("read RootHash reply: %v", err)
+	}
+	env, err := penne.DecodeEnvelope(frame)
+	if err != nil || env.Type() != penne.TypeRootHash {
+		t.Fatalf("frame before SyncComplete = %v (err=%v), want RootHash", env.TypeName(), err)
+	}
+
+	// Now send SyncComplete: the queued PutRecord must arrive immediately.
+	if _, err := pw.Write(penne.AppendFrame(nil, buildSyncCompleteFrame())); err != nil {
+		t.Fatalf("write SyncComplete: %v", err)
+	}
+	frame, err = fr.Next()
+	if err != nil {
+		t.Fatalf("read PutRecord after SyncComplete: %v", err)
+	}
+	env, err = penne.DecodeEnvelope(frame)
+	if err != nil || env.Type() != penne.TypePutRecord {
+		t.Fatalf("frame after SyncComplete = %v (err=%v), want PutRecord", env.TypeName(), err)
+	}
+}
+
+// Attaching a new session for the same penne registration must evict and cancel
+// the older session so notifications are never double-written, and presence
+// renewal must cover every linked profile on the registration (not just sess.user).
+func TestFrontlineAttachEvictsSupersededAndRenewsAllProfiles(t *testing.T) {
+	s := &server{core: mustStore(t)}
+	withPresenceWorker(s)
+	c := testCore(s)
+	store := s.notifStore()
+	now := time.Now()
+	const staleUser, realUser = "bde1931780c2c19b", "d7052e8f3396bbbe"
+	c.users[realUser] = &nxapi.User{ID: realUser}
+
+	assocID, _ := store.Register("dev1", staleUser, "", now)
+	store.NoteAccount(assocID, "1000000000510e1de1a4abc71a3d31be", "")
+	store.BindAccount("1000000000510e1de1a4abc71a3d31be", realUser)
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	sess1 := &penneSession{user: staleUser, penneID: assocID, ctx: ctx1, cancel: cancel1, send: make(chan penneOutbound, 4)}
+	sess2 := &penneSession{user: staleUser, penneID: assocID, ctx: ctx2, cancel: cancel2, send: make(chan penneOutbound, 4)}
+
+	s.notifHub().attach(sess1)
+	s.notifHub().attach(sess2)
+
+	if ctx1.Err() == nil {
+		t.Fatal("superseded session for same penneID was not cancelled")
+	}
+	s.SubmitNotification(PenneDelivery{ID: "ev-once", UserID: realUser, Kind: EventPresenceUpdated})
+	if len(sess1.send) != 0 {
+		t.Fatalf("evicted session received %d frame(s), want 0", len(sess1.send))
+	}
+	if len(sess2.send) != 1 {
+		t.Fatalf("live session received %d frame(s), want 1", len(sess2.send))
+	}
+
+	s.penneRenewPresence(sess2)
+	eventually(t, "UsersOn profile renewed even when sess.user is stale", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		for _, r := range c.renewals {
+			if r.UserID == realUser && r.Device == "" {
+				return true
+			}
+		}
+		return false
+	})
+}

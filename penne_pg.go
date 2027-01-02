@@ -110,6 +110,45 @@ func connectPenneStore(ctx context.Context, dsn, legacyFile string) (*penneStore
 			}
 			log.Printf("%s pruned %d shared/sentinel device mapping(s) on startup", logPrefix, pruned)
 		}
+		if removedAssocs, rmTickets, rmTokens := s.d.pruneContaminatedAssocs(); removedAssocs > 0 {
+			if err := s.persist(); err != nil {
+				pool.Close()
+				return nil, err
+			}
+			s.deleteTicketsAndTokensLocked(rmTickets, rmTokens, 0)
+			log.Printf("%s pruned %d contaminated shared association(s) (%d tickets, %d tokens) on startup",
+				logPrefix, removedAssocs, len(rmTickets), len(rmTokens))
+		}
+		if healedAssocs, updatedTickets := s.d.healStaleAssocUsers(); healedAssocs > 0 || len(updatedTickets) > 0 {
+			if err := s.persist(); err != nil {
+				pool.Close()
+				return nil, err
+			}
+			if len(updatedTickets) > 0 {
+				var batch pgx.Batch
+				for _, t := range updatedTickets {
+					tb, err := json.Marshal(t)
+					if err != nil {
+						pool.Close()
+						return nil, err
+					}
+					batch.Queue(`INSERT INTO penne_tickets (ticket_hash, data) VALUES ($1, $2) ON CONFLICT (ticket_hash) DO UPDATE SET data = EXCLUDED.data`, t.TicketHash, tb)
+				}
+				br := pool.SendBatch(ctx, &batch)
+				for range batch.Len() {
+					if _, err := br.Exec(); err != nil {
+						br.Close()
+						pool.Close()
+						return nil, err
+					}
+				}
+				if err := br.Close(); err != nil {
+					pool.Close()
+					return nil, err
+				}
+			}
+			log.Printf("%s healed %d stale association user(s) and %d ticket(s) on startup", logPrefix, healedAssocs, len(updatedTickets))
+		}
 	default:
 		// No row (pgx.ErrNoRows): first start on this database. Import the old file once.
 		if b, rerr := os.ReadFile(legacyFile); legacyFile != "" && rerr == nil {

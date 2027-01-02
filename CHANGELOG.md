@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Switch friends presence & Penne frontline reliability (`openpak/prds#905`):
+  - Heal stale pre-federation `assoc.UserID` and `penne_tickets.UserID` entries on `BindConsole`, `LinkNSA` (binding the profile account before `LinkNSA`), `sessionUser`, and startup migration (`healStaleAssocUsers`), persisting updated tickets to `penne_tickets`, and renew presence for every linked user in `UsersOn(sess.penneID)` (skipping `cert-...` IDs) so consoles do not lapse to offline or flood `presence for unknown user` 404s.
+  - Prune legacy shared/contaminated associations carrying more than 16 `account_ids` (and delete their tickets/tokens) on startup (`pruneContaminatedAssocs`), and target `penneMarkDelivered` / `penneMarkFailed` to the delivery's actual recipient user instead of looping over all `UsersOn(sess.penneID)`, eliminating multi-hundred-query `penneStore.mu` stalls and duplicate `penne_delivered` writes.
+  - Hold outbound `PutRecord` notifications on real console streams (`X-System-Version`) until `SyncComplete` (or the first steady-state frame) arrives so notifications cannot abort `npns` in sync state, acknowledge `SubscribeTopic` before persisting to Postgres, evict superseded sessions for the same `penneID` on `attach`, and cancel bidirectional streams on uplink `EOF`.
 - Isolate and prune shared sentinel device identities (`openpak/prds#707`): ignore `openpak-device` and all-zero blanked-PRODINFO `did` values in `deviceIDFromUA`, `Register`, `NoteAccount`, `BindConsole`, `Adopt`, `ConsoleAssoc`, `ResolveUser`, `AssocForDevice`, and `AssocIDForUser`, and automatically prune any legacy sentinel entries (including `AccountIDs` on associations previously linked to a shared sentinel) from `penne_state` on startup so unrelated consoles cannot cross-link accounts or inherit each other's `pushmo` tasks.
 
 ## v0.3.7 — 2026-12-18

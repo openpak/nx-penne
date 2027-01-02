@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -124,11 +125,14 @@ func (s *server) frontlineHeldOpen(w http.ResponseWriter, r *http.Request, rec *
 	fl.Flush() // let the client see the connection accepted before anything else
 
 	ctx, cancel := context.WithCancel(r.Context())
+	awaitingSync := r.Header.Get("X-System-Version") != ""
 	sess := &penneSession{
 		user: s.sessionUser(rec), device: rec.DeviceID, penneID: rec.PenneID,
-		ctx: ctx, cancel: cancel, send: make(chan penneOutbound, penneSendQueue), prio: make(chan []byte, 1),
+		cancelOnEOF: r.ContentLength < 0,
+		ctx:         ctx, cancel: cancel, send: make(chan penneOutbound, penneSendQueue), prio: make(chan []byte, 1),
 		done: make(chan struct{}),
 	}
+	sess.awaitingSync.Store(awaitingSync)
 	sess.asleep.Store(isSleepPowerState(r.Header.Get("X-Power-State")))
 	s.penneHub.attach(sess)
 	defer s.penneHub.detach(sess)
@@ -151,8 +155,12 @@ func (s *server) frontlineHeldOpen(w http.ResponseWriter, r *http.Request, rec *
 	// Reader: the request body carries the client's frames.
 	go s.penneRead(sess, r.Body)
 
-	// Finite-body connections need the same offline replay as stream connections.
-	s.penneWakeConsole(sess)
+	// Finite-body clients (Harbor) have no RootHash/SyncComplete handshake and
+	// replay immediately; real consoles (X-System-Version) replay once
+	// SyncComplete enters steady state so PutRecord frames do not abort npns.
+	if !awaitingSync {
+		s.penneWakeConsole(sess)
+	}
 	s.penneRenewPresence(sess)
 
 	ticker := time.NewTicker(frontlineKeepalive)
@@ -185,13 +193,13 @@ func (s *server) frontlineHeldOpen(w http.ResponseWriter, r *http.Request, rec *
 			s.notifStore().framesOut.Add(1)
 			if err := penne.WriteFrame(w, out.frame); err != nil {
 				if out.id != "" {
-					s.penneMarkFailed(sess, out.id, err)
+					s.penneMarkFailed(sess, out.user, out.id, err)
 				}
 				cancel()
 				continue
 			}
 			if out.id != "" {
-				s.penneMarkDelivered(sess, out.id)
+				s.penneMarkDelivered(sess, out.user, out.id)
 			}
 			fl.Flush()
 		case <-ticker.C:
@@ -234,11 +242,14 @@ func (s *server) frontlineStream(w http.ResponseWriter, r *http.Request, rec *pe
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	awaitingSync := r.Header.Get("X-System-Version") != ""
 	sess := &penneSession{
 		user: s.sessionUser(rec), device: rec.DeviceID, penneID: rec.PenneID,
-		ctx: ctx, cancel: cancel, send: make(chan penneOutbound, penneSendQueue), prio: make(chan []byte, 1),
+		cancelOnEOF: true,
+		ctx:         ctx, cancel: cancel, send: make(chan penneOutbound, penneSendQueue), prio: make(chan []byte, 1),
 		done: make(chan struct{}),
 	}
+	sess.awaitingSync.Store(awaitingSync)
 	sess.asleep.Store(isSleepPowerState(r.Header.Get("X-Power-State")))
 	s.penneHub.attach(sess)
 	defer s.penneHub.detach(sess)
@@ -248,10 +259,6 @@ func (s *server) frontlineStream(w http.ResponseWriter, r *http.Request, rec *pe
 	// Reader: the client's frames arrive as chunked request-body bytes.
 	body := newChunkReader(brw.Reader)
 	go s.penneRead(sess, body)
-
-	// Reconciliation first: anything the outbox owes this account goes out
-	// before new work (NTF-05 reconnect behavior).
-	s.penneWakeConsole(sess)
 
 	writeChunk := func(frame []byte) error {
 		if _, err := fmt.Fprintf(brw.Writer, "%x\r\n", len(frame)); err != nil {
@@ -271,6 +278,11 @@ func (s *server) frontlineStream(w http.ResponseWriter, r *http.Request, rec *pe
 		return
 	}
 	s.notifStore().framesOut.Add(1)
+	// Reconciliation after HandoverResult: consoles with X-System-Version wait
+	// for SyncComplete before receiving PutRecord notifications.
+	if !awaitingSync {
+		s.penneWakeConsole(sess)
+	}
 	s.penneRenewPresence(sess)
 
 	// Renew presence in nx-baas while the bidirectional stream is open and awake.
@@ -312,13 +324,13 @@ func (s *server) frontlineStream(w http.ResponseWriter, r *http.Request, rec *pe
 			// held-open path.
 			if err := writeChunk(penne.AppendFrame(nil, out.frame)); err != nil {
 				if out.id != "" {
-					s.penneMarkFailed(sess, out.id, err)
+					s.penneMarkFailed(sess, out.user, out.id, err)
 				}
 				cancel()
 				continue
 			}
 			if out.id != "" {
-				s.penneMarkDelivered(sess, out.id)
+				s.penneMarkDelivered(sess, out.user, out.id)
 			}
 		}
 	}
@@ -383,9 +395,11 @@ func (c *chunkReader) Read(p []byte) (int, error) {
 // in the persistent outbox (bounded there too) instead of growing here.
 const penneSendQueue = 64
 
-// penneOutbound is one queued write: the encoded frame plus the delivery id it
-// settles on success ("" for control frames like Pong, which settle nothing).
+// penneOutbound is one queued write: the encoded frame plus the recipient user
+// and delivery id it settles on success ("" for control frames like Pong, which
+// settle nothing).
 type penneOutbound struct {
+	user  string
 	id    string
 	frame []byte
 }
@@ -395,6 +409,12 @@ type penneSession struct {
 	user    string
 	device  string
 	penneID string
+	// cancelOnEOF ends the session when the client closes its uplink (true for
+	// bidirectional HTTP/2 and chunked streams; false for finite one-way holds).
+	cancelOnEOF bool
+	// awaitingSync holds outbound PutRecord notifications until SyncComplete
+	// (or any steady-state frame) arrives on real console streams.
+	awaitingSync atomic.Bool
 	// published is every (user, device) whose presence arrived on this
 	// connection, so the keepalive can renew what the console has already
 	// said rather than let it lapse between changes.
@@ -436,29 +456,43 @@ func (sess *penneSession) ack(name string) {
 	}
 }
 
-// offer queues a frame without ever blocking the caller; if this connection is
-// slow, the persistent outbox keeps the work.
+// offer queues a control or broadcast frame without blocking the caller.
 func (sess *penneSession) offer(id string, frame []byte) {
+	sess.offerFor("", id, frame)
+}
+
+// offerFor queues a delivery frame for userID without blocking the caller; if
+// this connection is slow, the persistent outbox keeps the work.
+func (sess *penneSession) offerFor(userID, id string, frame []byte) {
 	select {
-	case sess.send <- penneOutbound{id: id, frame: frame}:
+	case sess.send <- penneOutbound{user: userID, id: id, frame: frame}:
 	default:
 	}
 }
 
 // sessionUser is the account a live connection delivers for. A ticket minted
 // before its console signed in to BAAS carries the device certificate as its
-// subject, and the outbox is keyed by accounts — so the certificate is resolved
-// through what the login recorded. Without this a console reconnecting on an
-// old ticket is told there is nothing for it while its events expire.
+// subject, or a pre-federation user superseded by /links, and the outbox is
+// keyed by the linked account — so resolve both through what login and links
+// recorded.
 func (s *server) sessionUser(rec *penneTicketRec) string {
 	if rec == nil {
 		return ""
 	}
-	if u := s.notifStore().ResolveUser(rec.UserID); u != "" && u != rec.UserID {
-		log.Printf("[nx-penne] penne frontline: ticket names console %s; delivering for account %s", redact.Tag(rec.UserID), redact.Tag(u))
-		return u
+	store := s.notifStore()
+	u := rec.UserID
+	if resolved := store.ResolveUser(u); resolved != "" && resolved != u {
+		log.Printf("[nx-penne] penne frontline: ticket names console %s; delivering for account %s", redact.Tag(u), redact.Tag(resolved))
+		u = resolved
 	}
-	return rec.UserID
+	if rec.PenneID != "" {
+		if a := store.AssocByID(rec.PenneID); a != nil && a.UserID != "" && !strings.HasPrefix(a.UserID, "cert-") && a.UserID != u {
+			if strings.HasPrefix(u, "cert-") || !slices.Contains(store.UsersOn(rec.PenneID), u) {
+				u = a.UserID
+			}
+		}
+	}
+	return u
 }
 
 // penneSyncProbe rotates the answer to the console's RootHash through the
@@ -548,8 +582,14 @@ func (s *server) penneRead(sess *penneSession, body io.Reader) {
 			if errors.Is(err, io.EOF) {
 				// Worth saying out loud: an immediate EOF means the request
 				// carried no readable body, so nothing the console sends on
-				// this connection can ever reach us.
+				// this connection can ever reach us. On bidirectional streams
+				// (HTTP/2 or chunked) uplink EOF means the client closed the
+				// stream; cancel so the session detaches instead of lingering
+				// as a zombie.
 				log.Printf("[nx-penne] penne frontline: uplink ended after %d frame(s) (EOF)", read)
+				if sess.cancelOnEOF && sess.ctx.Err() == nil && sess.cancel != nil {
+					sess.cancel()
+				}
 				return
 			}
 			if sess.ctx.Err() == nil {
@@ -620,6 +660,12 @@ func (s *server) penneDispatch(sess *penneSession, frame []byte) {
 			log.Printf("[nx-penne] penne: RootHash from user=%s dropped, send queue full", redact.Tag(sess.user))
 		}
 
+	case penne.TypeSyncComplete: // 0x08 — console entered steady state after RootHash
+		log.Printf("[nx-penne] penne: SyncComplete from user=%s", redact.Tag(sess.user))
+		if sess.awaitingSync.Swap(false) {
+			s.penneWakeConsole(sess)
+		}
+
 	case penne.TypeSubscribeTopic: // 0x17, firmware-confirmed
 		payload, hasPayload := env.Payload()
 		var topic string
@@ -642,24 +688,30 @@ func (s *server) penneDispatch(sess *penneSession, frame []byte) {
 			log.Printf("[nx-penne] penne: SubscribeTopic without a readable topic (flags %v/%v); counted, not guessed", have[0], have[1])
 			return
 		}
+		// Ack before persisting to Postgres: a slow persistence write must never
+		// delay the Ack past the console's next request and abort npns.
+		sess.ack("topic.subscription")
+		if sess.awaitingSync.Swap(false) {
+			s.penneWakeConsole(sess)
+		}
 		store.AddSubscription(sess.user, sess.device, strings.ToLower(topic), time.Now())
 		// Every topic is logged by name: which string a followed News channel is
 		// subscribed under is still unrecovered, and this line is how hardware
 		// answers it (news.go).
 		log.Printf("[nx-penne] penne: subscribed user=%s device=%s topic=%s", redact.Tag(sess.user), redact.Tag(sess.device), redact.IDs(topic))
-		// Confirmation: SubscriptionUpdated carries one u64 (recovered shape);
-		// the value's meaning is not recovered -- we send the unix second as
-		// the least-surprising candidate, flagged in the protocol spec.
-		// SubscriptionUpdated does not clear the console's pending request;
-		// only an Ack naming the subscription does.
-		sess.ack("topic.subscription")
 	case penne.TypePing: // 16: three u64s recovered; echo field 0
+		if sess.awaitingSync.Swap(false) {
+			s.penneWakeConsole(sess)
+		}
 		var ping uint64
 		if payload, ok := env.Payload(); ok {
 			ping, _ = payload.U64(0)
 		}
 		sess.offer("", penne.BuildPong(ping))
 	case penne.TypeAck: // 9: one string — the name it read out of our frame
+		if sess.awaitingSync.Swap(false) {
+			s.penneWakeConsole(sess)
+		}
 		if payload, ok := env.Payload(); ok {
 			if id, ok := payload.String(0); ok {
 				log.Printf("[nx-penne] penne: ack=%q user=%s", redact.IDs(id), redact.Tag(sess.user))
@@ -698,6 +750,9 @@ func (s *server) penneDispatch(sess *penneSession, frame []byte) {
 		}
 		log.Printf("[nx-penne] penne: %s %s from user=%s", env.TypeName(), redact.IDs(name), redact.Tag(sess.user))
 		sess.ack(name)
+		if sess.awaitingSync.Swap(false) {
+			s.penneWakeConsole(sess)
+		}
 
 	case penne.TypePowerState: // 0x0e: uint16 enum field 0 (default 0=Awake, 1=Sleep)
 		state := ""
@@ -712,6 +767,9 @@ func (s *server) penneDispatch(sess *penneSession, frame []byte) {
 		// The console sends 0 (Awake) or 1 (Sleep) and waits 10 s for Ack("Awake" / "Sleep").
 		log.Printf("[nx-penne] penne: power state %s user=%s", state, redact.Tag(sess.user))
 		sess.ack(state)
+		if sess.awaitingSync.Swap(false) {
+			s.penneWakeConsole(sess)
+		}
 		s.penneSetPowerState(sess, state)
 
 	case penne.TypeHi, penne.TypeIdle, penne.TypeSubscriptionListRequest:
@@ -772,6 +830,9 @@ func (s *server) penneDispatch(sess *penneSession, frame []byte) {
 		if device != "" && user != "" {
 			sess.ack(user + "/" + device)
 			sess.published.Store(user, device)
+		}
+		if sess.awaitingSync.Swap(false) {
+			s.penneWakeConsole(sess)
 		}
 		if s.penneNoteSessionPresence(sess, p) {
 			return
@@ -862,10 +923,22 @@ func (s *server) penneRenewPresence(sess *penneSession) {
 	})
 	// A console that reconnected has published nothing on this connection, so the pairs above
 	// are empty and its claim from the previous one would lapse two minutes later (2026-10-15:
-	// leia read offline to everyone, no renew reached the core in 45 minutes). The user the
-	// session belongs to is enough: the core renews every claim a console made for them.
-	if sess.user != "" {
-		s.renewDevicePresence(sess.user, "")
+	// leia read offline to everyone, no renew reached the core in 45 minutes). Renew every
+	// linked profile on this console registration (and sess.user if it is a real BAAS user) so
+	// multi-profile consoles and consoles with legacy tickets never lapse to offline.
+	renewed := map[string]bool{}
+	renewUser := func(u string) {
+		if u == "" || strings.HasPrefix(u, "cert-") || renewed[u] {
+			return
+		}
+		renewed[u] = true
+		s.renewDevicePresence(u, "")
+	}
+	renewUser(sess.user)
+	if sess.penneID != "" {
+		for _, u := range s.notifStore().UsersOn(sess.penneID) {
+			renewUser(u)
+		}
 	}
 }
 
@@ -880,26 +953,34 @@ func (s *server) penneWakeConsole(sess *penneSession) {
 	}
 }
 
-// penneMarkDelivered settles a written delivery against whichever profile on
-// this console owns it. A connection is filed under the profile that
-// registered it, so a notification for the other profile on the same console
-// was never found here and was re-sent on every wake (2026-09-20: the same
-// presence_updated written once a second).
-func (s *server) penneMarkDelivered(sess *penneSession, id string) {
+// penneMarkDelivered settles a written delivery against the profile that owns
+// it. Targeting userID directly prevents looping over unrelated profiles on
+// multi-profile registrations and writing spurious delivered rows.
+func (s *server) penneMarkDelivered(sess *penneSession, userID, id string) {
 	store := s.notifStore()
 	now := time.Now()
-	store.MarkDelivered(sess.user, id, now)
+	if userID != "" {
+		store.MarkDelivered(userID, id, now)
+		return
+	}
+	if store.AckDelivery(sess.user, id, now) {
+		return
+	}
 	for _, u := range store.UsersOn(sess.penneID) {
-		if u != sess.user {
-			store.MarkDelivered(u, id, now)
+		if u != sess.user && store.AckDelivery(u, id, now) {
+			return
 		}
 	}
 }
 
 // penneMarkFailed schedules the retry against whichever profile owns it.
-func (s *server) penneMarkFailed(sess *penneSession, id string, err error) {
+func (s *server) penneMarkFailed(sess *penneSession, userID, id string, err error) {
 	store := s.notifStore()
 	now := time.Now()
+	if userID != "" {
+		store.MarkFailed(userID, id, err.Error(), now)
+		return
+	}
 	store.MarkFailed(sess.user, id, err.Error(), now)
 	for _, u := range store.UsersOn(sess.penneID) {
 		if u != sess.user {

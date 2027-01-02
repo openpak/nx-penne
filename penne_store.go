@@ -18,6 +18,7 @@ import (
 	"log"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -293,21 +294,24 @@ func (s *penneStore) RegistrationsFor(userID string) []string {
 	return out
 }
 
-// UsersOn lists the users whose profiles sit on this registration.
-func (s *penneStore) UsersOn(penneID string) []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	a := s.d.Assocs[penneID]
+func (d *penneData) usersOnAssoc(a *penneAssoc) []string {
 	if a == nil {
 		return nil
 	}
 	var out []string
 	for _, acct := range a.AccountIDs {
-		if u := s.d.AccountUsers[acct]; u != "" && !slices.Contains(out, u) {
+		if u := d.AccountUsers[acct]; u != "" && !slices.Contains(out, u) {
 			out = append(out, u)
 		}
 	}
 	return out
+}
+
+// UsersOn lists the users whose profiles sit on this registration.
+func (s *penneStore) UsersOn(penneID string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.d.usersOnAssoc(s.d.Assocs[penneID])
 }
 
 // AccountsFor lists the console account ids an event for this BAAS account can
@@ -357,18 +361,31 @@ func (s *penneStore) BindConsole(certID, userID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	changed := false
-	if s.d.ConsoleUsers[certID] != userID {
+	var updatedTickets []*penneTicketRec
+	prev := s.d.ConsoleUsers[certID]
+	if prev != userID {
 		s.d.ConsoleUsers[certID] = userID
 		changed = true
+		healedAssocs := map[string]bool{}
 		for _, a := range s.d.Assocs {
-			if a.UserID == certID {
+			if a == nil {
+				continue
+			}
+			// Heal registrations still stamped with the device certificate OR with the
+			// prior pre-federation user that no longer owns a profile on this console.
+			if a.UserID == certID || (prev != "" && a.UserID == prev && !slices.Contains(s.d.usersOnAssoc(a), prev)) {
 				a.UserID = userID
 				s.d.ByUser[userID] = a.ID
+				healedAssocs[a.ID] = true
 			}
 		}
 		for _, t := range s.d.Tickets {
-			if t.UserID == certID {
+			if t == nil {
+				continue
+			}
+			if t.UserID == certID || (prev != "" && t.UserID == prev && (healedAssocs[t.PenneID] || t.PenneID == "")) {
 				t.UserID = userID
+				updatedTickets = append(updatedTickets, t)
 			}
 		}
 	}
@@ -380,6 +397,9 @@ func (s *penneStore) BindConsole(certID, userID string) {
 	}
 	if changed {
 		s.saveLocked()
+	}
+	for _, t := range updatedTickets {
+		s.saveTicketLocked(t)
 	}
 }
 
@@ -797,14 +817,135 @@ func (s *penneStore) RecordPushChannel(userID, deviceAcct, service, deviceToken 
 	s.saveLocked()
 }
 
+// maxAccountsPerConsoleAssoc bounds how many distinct console profile IDs one
+// Penne registration may legitimately carry (Horizon OS caps local users at 8;
+// 16 leaves room for deleted/recreated profiles while catching legacy shared
+// registrations that accumulated unrelated consoles before sentinel isolation).
+const maxAccountsPerConsoleAssoc = 16
+
+// pruneContaminatedAssocs removes any legacy association that accumulated more
+// console profiles than one physical Switch can hold, along with its tickets
+// and tokens so affected consoles receive 401 and mint clean per-console ids.
+func (d *penneData) pruneContaminatedAssocs() (removedAssocs int, rmTickets, rmTokens []string) {
+	bad := map[string]bool{}
+	for id, a := range d.Assocs {
+		if a != nil && len(a.AccountIDs) > maxAccountsPerConsoleAssoc {
+			bad[id] = true
+			delete(d.Assocs, id)
+			removedAssocs++
+		}
+	}
+	if removedAssocs == 0 {
+		return 0, nil, nil
+	}
+	for k, id := range d.ByDevice {
+		if bad[id] {
+			delete(d.ByDevice, k)
+		}
+	}
+	for k, id := range d.ByUser {
+		if bad[id] {
+			delete(d.ByUser, k)
+		}
+	}
+	for h, t := range d.Tickets {
+		if t != nil && bad[t.PenneID] {
+			delete(d.Tickets, h)
+			rmTickets = append(rmTickets, h)
+		}
+	}
+	for k, tok := range d.Tokens {
+		if tok != nil && bad[tok.PenneID] {
+			delete(d.Tokens, k)
+			rmTokens = append(rmTokens, k)
+		}
+	}
+	return removedAssocs, rmTickets, rmTokens
+}
+
+// isStaleAssocUser reports whether userID on assoc a is empty, a raw device
+// certificate, or a pre-federation account that no longer owns any profile on a
+// while a has a known linked Nintendo Account.
+func (d *penneData) isStaleAssocUser(a *penneAssoc, userID string) bool {
+	if userID == "" || strings.HasPrefix(userID, "cert-") {
+		return true
+	}
+	if a == nil || a.NsaID == "" || userID == a.NsaID {
+		return false
+	}
+	return !slices.Contains(d.usersOnAssoc(a), userID)
+}
+
+// healStaleAssocUsers migrates registrations and live tickets still stamped
+// with a device certificate or pre-federation user onto the linked BAAS user.
+func (d *penneData) healStaleAssocUsers() (healedAssocs int, updatedTickets []*penneTicketRec) {
+	healedTicket := map[string]bool{}
+	for _, a := range d.Assocs {
+		if a == nil || a.RevokedAt != 0 || a.NsaID == "" || isSharedDeviceID(a.NsaID) {
+			continue
+		}
+		if d.isStaleAssocUser(a, a.UserID) {
+			oldUser := a.UserID
+			a.UserID = a.NsaID
+			d.ByUser[a.NsaID] = a.ID
+			healedAssocs++
+			for h, t := range d.Tickets {
+				if t != nil && t.PenneID == a.ID && t.RevokedAt == 0 && (t.UserID == oldUser || strings.HasPrefix(t.UserID, "cert-")) {
+					t.UserID = a.NsaID
+					if !healedTicket[h] {
+						healedTicket[h] = true
+						updatedTickets = append(updatedTickets, t)
+					}
+				}
+			}
+		}
+	}
+	for h, t := range d.Tickets {
+		if t == nil || t.RevokedAt != 0 || healedTicket[h] {
+			continue
+		}
+		a := d.Assocs[t.PenneID]
+		if a == nil || a.RevokedAt != 0 || a.UserID == "" || strings.HasPrefix(a.UserID, "cert-") || t.UserID == a.UserID {
+			continue
+		}
+		if strings.HasPrefix(t.UserID, "cert-") || !slices.Contains(d.usersOnAssoc(a), t.UserID) {
+			t.UserID = a.UserID
+			healedTicket[h] = true
+			updatedTickets = append(updatedTickets, t)
+		}
+	}
+	return healedAssocs, updatedTickets
+}
+
 // LinkNSA records the Nintendo Account binding a /links call carried, on the
-// registration it authenticated.
+// registration it authenticated, and heals registrations/tickets still bound to
+// a device certificate or stale pre-federation user.
 func (s *penneStore) LinkNSA(id, nsaID string, now time.Time) {
+	if isSharedDeviceID(nsaID) {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if a := s.d.Assocs[id]; a != nil {
-		a.NsaID = nsaID
-		s.saveLocked()
+	a := s.d.Assocs[id]
+	if a == nil {
+		return
+	}
+	oldUser := a.UserID
+	a.NsaID = nsaID
+	var updatedTickets []*penneTicketRec
+	if s.d.isStaleAssocUser(a, a.UserID) {
+		a.UserID = nsaID
+		s.d.ByUser[nsaID] = a.ID
+		for _, t := range s.d.Tickets {
+			if t != nil && t.PenneID == a.ID && t.RevokedAt == 0 && (t.UserID == oldUser || strings.HasPrefix(t.UserID, "cert-")) {
+				t.UserID = nsaID
+				updatedTickets = append(updatedTickets, t)
+			}
+		}
+	}
+	s.saveLocked()
+	for _, t := range updatedTickets {
+		s.saveTicketLocked(t)
 	}
 }
 
@@ -997,9 +1138,11 @@ func (s *penneStore) MarkDelivered(userID, eventID string, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	queue := s.d.Outbox[userID]
+	removed := false
 	for i, e := range queue {
 		if e.ID == eventID {
 			queue = append(queue[:i], queue[i+1:]...)
+			removed = true
 			break
 		}
 	}
@@ -1008,6 +1151,11 @@ func (s *penneStore) MarkDelivered(userID, eventID string, now time.Time) {
 	if seen == nil {
 		seen = map[string]int64{}
 		s.d.Delivered[userID] = seen
+	}
+	if !removed {
+		if _, already := seen[eventID]; already {
+			return
+		}
 	}
 	seen[eventID] = now.Unix()
 	s.delivered.Add(1)

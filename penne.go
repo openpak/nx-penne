@@ -127,12 +127,14 @@ func (s *server) penne(w http.ResponseWriter, r *http.Request, body []byte) {
 			nsa = str(cl, "sub")
 		}
 		if assoc, ok := s.penneAuthedAssocOpts(store, in, userID, deviceID, now, true); ok && nsa != "" {
-			store.LinkNSA(assoc.ID, nsa, now)
-			// The id token names this profile's own account.
+			// The id token names this profile's own account. Bind the profile
+			// before LinkNSA so a PATCH /links after federation sees the old
+			// pre-federation user replaced and heals assoc.UserID + tickets.
 			store.NoteAccount(assoc.ID, accountID, "")
 			if store.BindAccount(accountID, nsa) {
 				log.Printf("[nx-penne] penne: console account %s is %s (links)", redact.Tag(accountID), redact.Tag(nsa))
 			}
+			store.LinkNSA(assoc.ID, nsa, now)
 		}
 		writeJSON(w, 200, map[string]any{"nsa_id": nsa})
 	case strings.HasPrefix(host, "god.") && r.Method == "DELETE":

@@ -199,11 +199,37 @@ func penneEventJSON(d PenneDelivery) string {
 
 // ---------- live-session registry (connection fan-out) ----------
 
-// penneAttach registers a live frontline session for fan-out.
+// penneAttach registers a live frontline session for fan-out. When a console
+// opens a fresh frontline connection under the same penne registration, any
+// superseded session for that registration is detached and cancelled so dead
+// or duplicate streams do not accumulate and double-deliver notifications.
 func (h *penneHub) attach(sess *penneSession) {
+	var superseded []*penneSession
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	if sess.penneID != "" {
+		for u, list := range h.sessions {
+			kept := list[:0]
+			for _, x := range list {
+				if x != sess && x.penneID == sess.penneID {
+					superseded = append(superseded, x)
+					continue
+				}
+				kept = append(kept, x)
+			}
+			if len(kept) == 0 {
+				delete(h.sessions, u)
+			} else {
+				h.sessions[u] = kept
+			}
+		}
+	}
 	h.sessions[sess.user] = append(h.sessions[sess.user], sess)
+	h.mu.Unlock()
+	for _, old := range superseded {
+		if old.cancel != nil {
+			old.cancel()
+		}
+	}
 }
 
 // penneDetach removes a closing session.
@@ -236,15 +262,28 @@ func (s *server) penneWake(userID string) {
 	h.mu.Lock()
 	// The user's own connections, and every connection of a console that
 	// holds one of the user's profiles: one console, one connection, filed
-	// under the user it was registered for.
-	sessions := append([]*penneSession(nil), h.sessions[userID]...)
+	// under the user it was registered for. Sessions still inside their
+	// RootHash -> SyncComplete handshake are skipped until steady state so
+	// PutRecord notifications cannot abort npns before SyncComplete.
+	var sessions []*penneSession
+	seen := make(map[*penneSession]bool)
+	add := func(sess *penneSession) {
+		if seen[sess] || sess.awaitingSync.Load() {
+			return
+		}
+		seen[sess] = true
+		sessions = append(sessions, sess)
+	}
+	for _, sess := range h.sessions[userID] {
+		add(sess)
+	}
 	for u, list := range h.sessions {
 		if u == userID {
 			continue
 		}
 		for _, sess := range list {
 			if slices.Contains(regs, sess.penneID) {
-				sessions = append(sessions, sess)
+				add(sess)
 			}
 		}
 	}
@@ -270,7 +309,7 @@ func (s *server) penneWake(userID string) {
 			if penneSendEvents {
 				// The pipeline's own tests drive the old MessageRequest
 				// carrier; a console never sees it (penneSendEvents).
-				sess.offer(e.ID, penneEventFrame(e))
+				sess.offerFor(e.UserID, e.ID, penneEventFrame(e))
 				continue
 			}
 			// A notification is a kind-1 message inside a PutRecord, routed
@@ -278,7 +317,7 @@ func (s *server) penneWake(userID string) {
 			// (docs/penne-record-shape-2026-09-16.md).
 			log.Printf("[nx-penne] notify: writing %s to the wire for %s (id=%s, device=%s)", e.Kind, redact.Tag(e.UserID), redact.Tag(e.ID), redact.Tag(sess.device))
 			for _, frame := range s.penneMessageFrames(e) {
-				sess.offer(e.ID, frame)
+				sess.offerFor(e.UserID, e.ID, frame)
 			}
 		}
 	}

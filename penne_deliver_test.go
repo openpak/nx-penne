@@ -299,7 +299,10 @@ func TestNotificationReachesTheSecondProfileOnAConsole(t *testing.T) {
 	}
 	// Writing it settles it against the profile that owns it, not the profile
 	// the connection is filed under: otherwise it is re-sent on every wake.
-	s.penneMarkDelivered(sess, "ev1")
+	s.penneMarkDelivered(sess, tobagin.ID, "ev1")
+	if s.notifStore().SeenRecently(leia.ID, "ev1", time.Now()) {
+		t.Fatal("settling tobagin's delivery polluted leia's delivered set")
+	}
 	for len(sess.send) > 0 {
 		<-sess.send
 	}

@@ -49,5 +49,15 @@ all-zero `did` values from blanked PRODINFO User-Agents) are ignored by `Registe
 `BindConsole`, `Adopt`, `ConsoleAssoc`, `ResolveUser`, `AssocForDevice`, and `AssocIDForUser`
 so unrelated consoles can never collide onto one Penne registration or cross-contaminate
 `nx-shop` `pushmo` lookups; any previously persisted sentinel entries (and the `AccountIDs`
-lists on associations previously linked to a shared sentinel) in `penne_state` are pruned
-automatically on startup.
+lists on associations previously linked to a shared sentinel) as well as legacy shared
+associations with more than 16 accumulated `AccountIDs` are pruned automatically on startup
+along with their tickets and tokens.
+
+Registrations and live login tickets still bound to a device certificate or pre-federation
+account are healed automatically on `BindConsole`, `LinkNSA`, frontline session open, and
+startup (`healStaleAssocUsers`), and periodic keepalives renew presence for every linked
+profile on the console (`UsersOn(penneID)`). On real Switch streams (`X-System-Version`),
+outbound `PutRecord` notifications wait for `SyncComplete` (or the first steady-state frame)
+before dispatch, `SubscribeTopic` is acknowledged prior to Postgres persistence, superseded
+sessions for the same `penneID` are evicted on `attach`, bidirectional streams cancel on
+uplink `EOF`, and delivery settlement targets the event's recipient user directly.

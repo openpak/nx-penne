@@ -515,3 +515,103 @@ func TestSharedSentinelDeviceIDsIsolatedAndPruned(t *testing.T) {
 		t.Error("real AccountUsers was removed")
 	}
 }
+
+func TestHealStaleAssocUsersAndLinkNSAAfterFederation(t *testing.T) {
+	s := newPenneStore()
+	now := time.Now()
+	const certID = "cert-48fe8aa35603f381"
+	const preFed = "bde1931780c2c19b"
+	const realUser = "d7052e8f3396bbbe"
+	const acctID = "1000000000510e1de1a4abc71a3d31be"
+
+	assocID, pw := s.Register("dev1", certID, "", now)
+	s.BindConsole(certID, preFed)
+	_, ticket, err := s.IssueTicket(assocID, pw, now, time.Hour)
+	if err != nil {
+		t.Fatalf("issue ticket: %v", err)
+	}
+	if rec, err := s.ValidateTicket(ticket, "dev1", now); err != nil || rec.UserID != preFed {
+		t.Fatalf("pre-fed ticket = %+v err=%v, want user %s", rec, err, preFed)
+	}
+
+	// Federation rebinds the profile and calls LinkNSA: assoc.UserID, ByUser,
+	// and live tickets must all migrate from the stale pre-fed user.
+	s.NoteAccount(assocID, acctID, preFed)
+	s.BindAccount(acctID, realUser)
+	s.LinkNSA(assocID, realUser, now)
+
+	if got := s.AssocByID(assocID).UserID; got != realUser {
+		t.Fatalf("assoc.UserID = %q, want %q", got, realUser)
+	}
+	if got := s.AssocIDForUser(realUser); got != assocID {
+		t.Fatalf("ByUser[%s] = %q, want %q", realUser, got, assocID)
+	}
+	if rec, err := s.ValidateTicket(ticket, "dev1", now); err != nil || rec.UserID != realUser {
+		t.Fatalf("post-LinkNSA ticket = %+v err=%v, want user %s", rec, err, realUser)
+	}
+
+	// Multi-profile safety: linking a second profile on the same console must
+	// not clobber assoc.UserID while the first user still owns a profile on it.
+	const secondAcct = "1000000000510e1de1a4abc71a3d31bf"
+	const secondUser = "d41c1198b1d5d7dc"
+	s.NoteAccount(assocID, secondAcct, "")
+	s.BindAccount(secondAcct, secondUser)
+	s.LinkNSA(assocID, secondUser, now)
+	if got := s.AssocByID(assocID).UserID; got != realUser {
+		t.Fatalf("multi-profile LinkNSA clobbered assoc.UserID = %q, want %q", got, realUser)
+	}
+
+	// Startup migration heals pre-existing stale associations and tickets.
+	legacyID, legacyPw := s.Register("dev2", "old-prefed-user", "", now)
+	_, legacyTicket, _ := s.IssueTicket(legacyID, legacyPw, now, time.Hour)
+	s.d.Assocs[legacyID].NsaID = "real-user-2"
+	s.d.Assocs[legacyID].AccountIDs = []string{"10000000000000000000000000000002"}
+	s.d.AccountUsers["10000000000000000000000000000002"] = "real-user-2"
+
+	healedAssocs, healedTickets := s.d.healStaleAssocUsers()
+	if healedAssocs != 1 || len(healedTickets) != 1 {
+		t.Fatalf("healStaleAssocUsers = (%d, %d), want (1, 1)", healedAssocs, len(healedTickets))
+	}
+	if got := s.AssocByID(legacyID).UserID; got != "real-user-2" {
+		t.Fatalf("healed assoc.UserID = %q, want real-user-2", got)
+	}
+	if rec, err := s.ValidateTicket(legacyTicket, "dev2", now); err != nil || rec.UserID != "real-user-2" {
+		t.Fatalf("healed ticket = %+v err=%v, want real-user-2", rec, err)
+	}
+}
+
+func TestPruneContaminatedAssocs(t *testing.T) {
+	s := newPenneStore()
+	now := time.Now()
+	badID, badPw := s.Register("dev-bad", "u-bad", "", now)
+	_, _, _ = s.IssueTicket(badID, badPw, now, time.Hour)
+	_, _ = s.NotificationToken(badID, badPw, "u-bad", "dev-bad", now)
+	for i := 0; i < maxAccountsPerConsoleAssoc+1; i++ {
+		s.d.Assocs[badID].AccountIDs = append(s.d.Assocs[badID].AccountIDs, fmt.Sprintf("%032x", i+1))
+	}
+	goodID, goodPw := s.Register("dev-good", "u-good", "", now)
+	_, goodTicket, _ := s.IssueTicket(goodID, goodPw, now, time.Hour)
+	s.d.Assocs[goodID].AccountIDs = []string{"000000000000000000000000000000aa"}
+
+	removed, rmTickets, rmTokens := s.d.pruneContaminatedAssocs()
+	if removed != 1 || len(rmTickets) != 1 || len(rmTokens) != 1 {
+		t.Fatalf("pruneContaminatedAssocs = (%d, %d, %d), want (1, 1, 1)", removed, len(rmTickets), len(rmTokens))
+	}
+	if s.KnowsAssoc(badID) {
+		t.Fatal("contaminated assoc survived prune")
+	}
+	if _, err := s.ValidateTicket(goodTicket, "dev-good", now); err != nil {
+		t.Fatalf("clean assoc ticket broken: %v", err)
+	}
+}
+
+func TestMarkDeliveredIsIdempotent(t *testing.T) {
+	s := newPenneStore()
+	now := time.Now()
+	s.Submit(PenneDelivery{ID: "ev-idem", UserID: "u1", Kind: "presence_updated"}, now)
+	s.MarkDelivered("u1", "ev-idem", now)
+	s.MarkDelivered("u1", "ev-idem", now)
+	if got := s.delivered.Load(); got != 1 {
+		t.Fatalf("delivered counter = %d, want 1", got)
+	}
+}
